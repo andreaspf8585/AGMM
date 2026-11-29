@@ -4,6 +4,9 @@ Youtube channel: https://www.youtube.com/@andreas.gkogkos
 
 ![AGMM modules](docs/images/mosaic_3840x2160.png)
 
+## Manual installation
+[Currently the plugin is not publised in VCV library. You have to install it manually. Here's how:](docs/InstallPlugin.md)
+
 ## Introduction
 The AGMM plugin is a comprehensive suite of 61 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
 
