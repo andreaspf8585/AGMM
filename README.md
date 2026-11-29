@@ -257,4 +257,4 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ## Manually install (use at your own risk)
 
-Get the latest plugin from https://github.com/andreaspf8585/AGMM/releases/tag/AGMM
+Get the latest plugin from https://github.com/andreaspf8585/AGMM/releases
