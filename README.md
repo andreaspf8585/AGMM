@@ -1,5 +1,8 @@
 # AGMM
 author: Andreas Gkogkos, andreas.gkogkos@protonmail.com
+Youtube channel: https://www.youtube.com/@andreas.gkogkos
+
+![AGMM modules](docs/images/mosaic_3840x2160.png)
 
 ## Introduction
 The AGMM plugin is a comprehensive suite of 61 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
