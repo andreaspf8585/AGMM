@@ -530,6 +530,18 @@
         "Clock",
         "Timing"
       ]
+    },
+    {
+      "slug": "DNB",
+      "name": "DNB",
+      "description": "Rythm generator",
+      "tags": [
+        "DNB",
+        "Jungle",
+        "Rythm",
+        "Generator",
+        "Sequencer"
+      ]
     }
   ]
 }
