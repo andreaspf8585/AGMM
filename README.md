@@ -8,7 +8,7 @@ Youtube channel: https://www.youtube.com/@andreas.gkogkos
 [Currently the plugin is not publised in VCV library. You have to install it manually. Here's how:](docs/InstallPlugin.md)
 
 ## Introduction
-The AGMM plugin is a comprehensive suite of 61 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
+The AGMM plugin is a comprehensive suite of 62 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
 
 At its core, the collection embraces the philosophy of self-composing machines—instruments that can schedule their own chords, layers, and textures. The flagship AMB module exemplifies this approach: an 8-voice detuned pad with tape-loop bells, Euclidean heartbeat layers, and probabilistic processing that runs through granular clouds and cathedral reverbs. Its compact sibling AMB_MINI offers the same automatic chord progression engine in a smaller footprint, allowing both to coexist in a single patch.
 
@@ -17,6 +17,8 @@ Beyond the generative instruments, the collection offers an exhaustive array of 
 The collection's chaos and modulation sources are equally ambitious: physics-driven generators based on pendula, strange attractors, N-body gravity simulations, and even a Galton board with real ball physics. These aren't abstract LFOs but simulated physical systems integrated at audio rate with RK4 methods, producing genuinely unpredictable yet controllable modulation.
 
 Probability and randomness are woven throughout—from the simple dice rolls of Dice to the 16-voice pattern-recording capabilities of DiceOnSteroids, from the per-channel dice of LuckyGate to Euclidean step grids and generative arpeggiators like ArpLib with its 20-group chord library.
+
+The rhythmic side is covered by DNB, an 80 HP jungle / drum & bass percussion generator with fifteen fully synthesized drum lanes, a deterministic bar engine driven by style, density, chaos, swing, humanization and drift, and a master section of filter, bit crush, parallel compression and dub delay—its three break voices are drum-synth interpretations rather than samples.
 
 The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, and trust system) and Lifeform add a dimension of audio-reactive generative eye candy. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain.
 
@@ -29,7 +31,7 @@ Whether you're building a self-playing ambient patch, exploring chaotic modulati
 
 # AGMM Module Catalogue
 
-The plugin is a collection of **61 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
+The plugin is a collection of **62 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
 
 ---
 
@@ -147,7 +149,16 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 10. Pitch Processing
+## 10. Drums & Percussion
+*Synthesized rhythm machines driven by style, probability and chaos.*
+
+| Module | Description |
+|--------|-------------|
+| **DNB** | 80 HP jungle / drum & bass percussion generator. Fifteen fully synthesized drum lanes — three break voices (AMEN, THINK, APACH, drum-synth interpretations rather than samples), kick, snare, ghost snare, hi-hat, rimshot, dub percussion, conga, bongo, shaker, metallic hit, glitch percussion and reverse cymbal. Deterministic bar generation: the same seed and bar number always produce the same bar, while density, chaos, swing, humanization and drift morph it in place. Internal clock or external clock at 1/4, 1/8, 1/16 or 24 PPQN with automatic resolution detection. Per-lane pitch, level, mute, trigger replacement, V/oct tracking and live pitch CV; freeze, stutter and mutate performance controls. Master section: state-variable filter, bit crush, parallel compression, dub delay, DC blocking and soft limiting. Live bar grid, waveform, spectrum, style name and meters. |
+
+---
+
+## 11. Pitch Processing
 *Quantisation, tuning and scale mapping.*
 
 | Module | Description |
@@ -156,7 +167,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 11. Sampling
+## 12. Sampling
 *Audio capture and playback.*
 
 | Module | Description |
@@ -165,7 +176,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 12. Utilities & Logic
+## 13. Utilities & Logic
 *Routing, logic, range mapping, crossfading and master clock generation.*
 
 | Module | Description |
@@ -179,7 +190,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 13. Mixers & VCAs
+## 14. Mixers & VCAs
 *Level control, mixing and polyphonic gain.*
 
 | Module | Description |
@@ -191,7 +202,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 14. Envelopes
+## 15. Envelopes
 *Shaped control voltages.*
 
 | Module | Description |
@@ -200,7 +211,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 15. Switches & Routing
+## 16. Switches & Routing
 *Sequential routing of one signal across many or many across one.*
 
 | Module | Description |
@@ -210,7 +221,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 16. Noise, Weather & Field Recordings
+## 17. Noise, Weather & Field Recordings
 *Environmental textures and non-tonal sounds.*
 
 | Module | Description |
@@ -219,7 +230,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 
 ---
 
-## 17. Visualisers
+## 18. Visualisers
 *Audio-reactive graphics, generative eye candy and live signal monitors.*
 
 | Module | Description |
@@ -243,6 +254,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 | Chaos & Modulation | 7 | BouncingBalls, Galton, PsyLFO, RandomWalk, Spikes, SpringPendulum, XBodyProblem |
 | Random & Probability | 3 | Dice, DiceOnSteroids, LuckyGate |
 | Sequencers & Patterns | 5 | Arplib, CellAutoGate, ExpressArpeggiator, PsySeq, Stasis |
+| Drums & Percussion | 1 | DNB |
 | Pitch Processing | 1 | Quantara |
 | Sampling | 1 | Sampler |
 | Utilities & Logic | 6 | Clockwork, Gates, Merger, Range, Splitter, Swapper |
@@ -251,7 +263,7 @@ The plugin is a collection of **61 modules** grouped into functional families. M
 | Switches & Routing | 2 | SwitchLines1to8, SwitchLines8to1 |
 | Noise & Weather | 1 | RainStorm |
 | Visualisers | 3 | Evolved, Lifeform, Plot |
-| **Total** | **61** | |
+| **Total** | **62** | |
 ## Module Documentation
 
 [Explore the AGMM modules documentation (alphabeticaly)](docs/README.md)

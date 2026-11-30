@@ -2,12 +2,13 @@
 #include "plugin.hpp"
 #include "DnbEngine.hpp"
 #include "DnbView.hpp"
+#include "DnbEditor.hpp"
 #include <atomic>
 #include "YouTubeLoad.hpp"
 #include "GitLoad.hpp"
 #include "Knob_arcs.hpp"
 
-struct DNB : Module
+struct DNB : Module, dnbedit::Host
 {
     enum ParamId
     {
@@ -56,6 +57,14 @@ struct DNB : Module
     bool removePatched = false;
     float mutateFlash = 0.f;
 
+    // user-edited styles, and the audio thread's copy of the one that is playing
+    dnb::StyleBank bank;
+    dnb::Pattern livePattern;
+    int liveStyle = -1;
+    uint32_t liveRevision = 0;
+    std::atomic<uint32_t> auditionRequest{0}; // one bit per voice
+    std::atomic<int> heldBar{-1};             // style * 2 + bar, -1: not held
+
     DNB()
     {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -102,6 +111,7 @@ struct DNB : Module
         getParamQuantity(RES_PARAM)->randomizeEnabled = false;
         getParamQuantity(TEMPO_PARAM)->randomizeEnabled = false;
         getParamQuantity(MASTER_PARAM)->randomizeEnabled = false;
+        getParamQuantity(FREEZE_PARAM)->randomizeEnabled = false;
 
         configInput(CLOCK_INPUT, "Clock");
         configInput(RESET_INPUT, "Reset");
@@ -128,6 +138,7 @@ struct DNB : Module
         Module::onReset(e);
         removePatched = false;
         engine.seed = random::u32() | 1u;
+        bank.clear(); // Initialize also restores the factory styles (undoable)
         resetRequest = true;
     }
 
@@ -143,11 +154,77 @@ struct DNB : Module
         params[STYLE_PARAM].setValue((float)(((index % n) + n) % n));
     }
 
-    void randomStyle()
+    // any style except the current one
+    int randomIndex()
     {
-        // any style except the current one
         const int n = dnb::styleCount();
-        selectStyle(styleKnob() + 1 + (int)(random::u32() % (uint32_t)(n - 1)));
+        return styleKnob() + 1 + (int)(random::u32() % (uint32_t)(n - 1));
+    }
+
+    // The style knob plus the style CV.
+    int effectiveStyle()
+    {
+        const float cv = clamp(inputs[STYLE_INPUT].getVoltage() / 10.f, -1.f, 1.f);
+        return clamp(styleKnob() + (int)std::round(cv * (dnb::styleCount() - 1)), 0, dnb::styleCount() - 1);
+    }
+
+    // UI thread: changes a knob or switch and records it for undo.
+    void setParamUndoable(int paramId, float value, const std::string &name)
+    {
+        const float old = params[paramId].getValue();
+        params[paramId].setValue(value);
+        if (params[paramId].getValue() == old)
+            return;
+        history::ParamChange *h = new history::ParamChange;
+        h->name = name;
+        h->moduleId = id;
+        h->paramId = paramId;
+        h->oldValue = old;
+        h->newValue = params[paramId].getValue();
+        APP->history->push(h);
+    }
+
+    // dnbedit::Host
+    dnb::StyleBank &styleBank() override { return bank; }
+    const dnb::Engine &engineState() const override { return engine; }
+    int playingStyle() override { return effectiveStyle(); }
+    bool running() override { return params[RUN_PARAM].getValue() > 0.5f; }
+    void chooseStyle(int index) override
+    {
+        const int n = dnb::styleCount();
+        setParamUndoable(STYLE_PARAM, (float)(((index % n) + n) % n), "change DNB style");
+    }
+    void useTempo(int bpm) override { setParamUndoable(TEMPO_PARAM, (float)bpm, "change DNB tempo"); }
+    bool voiceOn(int lane) override { return params[ON_PARAM + lane].getValue() > 0.5f; }
+    void toggleVoice(int lane) override
+    {
+        setParamUndoable(ON_PARAM + lane, voiceOn(lane) ? 0.f : 1.f, "toggle DNB voice");
+    }
+    void audition(int lane) override { auditionRequest.fetch_or(1u << lane); }
+    void holdBar(int style, int bar) override { heldBar = bar < 0 ? -1 : style * dnb::BARS + bar; }
+
+    // Audio thread: hands the engine the user's version of the current style.
+    void syncPattern()
+    {
+        const uint32_t revision = bank.revision();
+        if (controls.style != liveStyle || revision != liveRevision)
+        {
+            bool isUserStyle = false;
+            if (bank.tryFetch(controls.style, livePattern, isUserStyle))
+            {
+                liveStyle = controls.style;
+                liveRevision = revision;
+                controls.pattern = isUserStyle ? &livePattern : nullptr;
+                controls.patternRevision = revision;
+            }
+            else if (controls.style != liveStyle)
+            {
+                controls.pattern = nullptr; // the editor is writing: try again next time
+                liveStyle = -1;
+            }
+        }
+        const int held = heldBar.load();
+        controls.barLock = (held >= 0 && held / dnb::BARS == controls.style) ? held % dnb::BARS : -1;
     }
 
     // LIVE: -5..+5 V sets the pitch knob over its full range. Writing the parameter
@@ -178,9 +255,7 @@ struct DNB : Module
         controls.run = params[RUN_PARAM].getValue() > 0.5f;
         controls.clockRes = (int)std::round(params[RES_PARAM].getValue());
         controls.bpm = params[TEMPO_PARAM].getValue();
-        const float styleCv = clamp(inputs[STYLE_INPUT].getVoltage() / 10.f, -1.f, 1.f);
-        controls.style = clamp(styleKnob() + (int)std::round(styleCv * (dnb::styleCount() - 1)),
-                               0, dnb::styleCount() - 1);
+        controls.style = effectiveStyle();
         controls.density = params[DENSITY_PARAM].getValue();
         // chaos CV is rounded so a noisy cable does not rebuild the bar constantly
         const float chaos = params[CHAOS_PARAM].getValue() + inputs[CHAOS_INPUT].getVoltage() / 10.f;
@@ -219,13 +294,16 @@ struct DNB : Module
         }
         if (randomButton.process(params[RANDOM_PARAM].getValue() > 0.5f))
         {
-            randomStyle();
+            selectStyle(randomIndex());
             buttonFlash[2] = 1.f;
         }
 
         const bool controlTick = controlDivider.process();
         if (controlTick || engine.step < 0)
+        {
             readControls();
+            syncPattern();
+        }
         readLive(); // every sample
         // gates act on the exact sample
         controls.stutter = params[STUTTER_PARAM].getValue() > 0.5f || inputs[STUTTER_INPUT].getVoltage() >= 1.f;
@@ -242,6 +320,15 @@ struct DNB : Module
             in.trigConnected[i] = inputs[TRIG_INPUT + i].isConnected();
             in.outConnected[i] = outputs[VOICE_OUTPUT + i].isConnected();
             in.voct[i] = inputs[VOCT_INPUT + i].getVoltage();
+        }
+
+        if (controlTick)
+        {
+            // voices clicked in the style editor
+            const uint32_t voices = auditionRequest.exchange(0);
+            for (int i = 0; voices && i < dnb::LANES; i++)
+                if (voices & (1u << i))
+                    engine.audition(i, controls);
         }
 
         dnb::Outputs out;
@@ -281,6 +368,7 @@ struct DNB : Module
         json_object_set_new(root, "seed", json_integer(engine.seed));
         json_object_set_new(root, "patternBar", json_integer(engine.patternBar));
         json_object_set_new(root, "removePatched", json_boolean(removePatched));
+        json_object_set_new(root, "customStyles", dnb::bankToJson(bank));
         return root;
     }
 
@@ -292,6 +380,7 @@ struct DNB : Module
             engine.patternBar = (int)json_integer_value(j);
         if (json_t *j = json_object_get(root, "removePatched"))
             removePatched = json_boolean_value(j);
+        dnb::bankFromJson(json_object_get(root, "customStyles"), bank); // none: factory styles
         engine.dirty = true;
     }
 };
@@ -305,24 +394,11 @@ struct DnbPanel : widget::TransparentWidget
     }
 };
 
-// Style menu, grouped by family.
+// Style menu, grouped by family; choosing a style can be undone.
 static void appendStyleMenu(ui::Menu *menu, DNB *module)
 {
-    for (int family = 0; family < dnb::FAMILIES; family++)
-    {
-        const bool here = dnb::style(module->styleKnob()).family == family;
-        menu->addChild(createSubmenuItem(dnb::familyName(family), here ? CHECKMARK_STRING : "", [=](ui::Menu *sub) {
-            for (int i = 0; i < dnb::styleCount(); i++)
-            {
-                if (dnb::style(i).family != family)
-                    continue;
-                sub->addChild(createCheckMenuItem(string::f("%02d  ", i + 1) + dnb::styleName(i),
-                                                  string::f("%d BPM", dnb::style(i).bpm),
-                                                  [=]() { return module->styleKnob() == i; },
-                                                  [=]() { module->selectStyle(i); }));
-            }
-        }));
-    }
+    dnbedit::appendStyleMenu(menu, module->bank, module->styleKnob(),
+                             [=](int i) { module->chooseStyle(i); });
 }
 
 // Click zones on the style screen: arrows step through the list, the name opens the menu.
@@ -338,9 +414,9 @@ struct DnbStyleSelector : widget::OpaqueWidget
             return;
         }
         if (e.pos.x < 30.f)
-            module->selectStyle(module->styleKnob() - 1);
+            module->chooseStyle(module->styleKnob() - 1);
         else if (e.pos.x > box.size.x - 30.f)
-            module->selectStyle(module->styleKnob() + 1);
+            module->chooseStyle(module->styleKnob() + 1);
         else
         {
             ui::Menu *menu = createMenu();
@@ -428,6 +504,18 @@ struct DNBWidget : ModuleWidget
         selector->module = module;
         addChild(selector);
 
+        // style editor: its button sits in the free place of the browse row
+        dnbedit::EditButton *edit = new dnbedit::EditButton;
+        edit->box.size = Vec(32.f, 18.f);
+        edit->box.pos = Vec(colX(3), Y_ROW4).minus(edit->box.size.mult(0.5f));
+        edit->owner = this;
+        addChild(edit);
+        dnbedit::EditedBadge *badge = new dnbedit::EditedBadge;
+        badge->box.size = Vec(8.f, 8.f);
+        badge->box.pos = Vec(SIDE_X + SIDE_W - 10.f, STYLE_Y + 2.f);
+        badge->module = module;
+        addChild(badge);
+
         addChild(createWidget<ScrewSilver>(Vec(RACK_GRID_WIDTH, 0)));
         addChild(createWidget<ScrewSilver>(Vec(box.size.x - 2 * RACK_GRID_WIDTH, 0)));
         addChild(createWidget<ScrewSilver>(Vec(RACK_GRID_WIDTH, RACK_GRID_HEIGHT - RACK_GRID_WIDTH)));
@@ -499,11 +587,20 @@ struct DNBWidget : ModuleWidget
         if (!module)
             return;
         menu->addChild(new MenuSeparator);
+        const int playing = module->playingStyle();
+        menu->addChild(createMenuItem("Edit current style...", "", [=]() { dnbedit::open(this); }));
+        menu->addChild(createMenuItem(
+            "Revert current style to factory", "",
+            [=]() { dnbedit::applyEdit(module, playing, dnb::factoryPattern(playing), "revert DNB style"); },
+            !module->bank.isEdited(playing)));
+        menu->addChild(createMenuItem("Revert all edited styles", "", [=]() { dnbedit::revertAll(module); },
+                                      module->bank.edits().empty()));
+        menu->addChild(new MenuSeparator);
         menu->addChild(createSubmenuItem("Style", dnb::styleName(module->styleKnob()),
                                          [=](ui::Menu *sub) { appendStyleMenu(sub, module); }));
-        menu->addChild(createMenuItem("Random style", "", [=]() { module->randomStyle(); }));
+        menu->addChild(createMenuItem("Random style", "", [=]() { module->chooseStyle(module->randomIndex()); }));
         menu->addChild(createMenuItem("Set tempo to the style's typical BPM", "", [=]() {
-            module->params[DNB::TEMPO_PARAM].setValue((float)dnb::style(module->styleKnob()).bpm);
+            module->useTempo(module->bank.get(module->playingStyle()).bpm);
         }));
         menu->addChild(new MenuSeparator);
         menu->addChild(createBoolPtrMenuItem("Patched voice outputs leave the mix", "", &module->removePatched));

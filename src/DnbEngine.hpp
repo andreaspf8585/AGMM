@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 #include "DnbStyles.hpp"
+#include "DnbPattern.hpp"
 
 namespace dnb
 {
@@ -537,6 +538,11 @@ namespace dnb
         float level[LANES]; // 0..1
         bool on[LANES];
         bool removePatched = false; // patched voice outputs leave the mix
+        // The user's version of 'style', or nullptr for the factory pattern. The
+        // revision must change whenever the contents behind the pointer change.
+        const Pattern *pattern = nullptr;
+        uint32_t patternRevision = 0;
+        int barLock = -1; // -1: normal cycle, 0: repeat the groove bar, 1: repeat the fill
         Controls()
         {
             for (int i = 0; i < LANES; i++)
@@ -587,6 +593,10 @@ namespace dnb
         bool dirty = true;
         int genStyle = -1;
         float genParams[5] = {-1.f, -1.f, -1.f, -1.f, -1.f};
+        const Pattern *genPattern = nullptr;
+        uint32_t genRevision = 0;
+        int genLock = -1;
+        bool fillBar = false; // the grid holds the fill bar
         bool stutterWas = false;
         int stutterStep = 0;
 
@@ -687,12 +697,14 @@ namespace dnb
         void generate(const Controls &c)
         {
             const int si = std::min(std::max(c.style, 0), styleCount() - 1);
-            const Style &st = style(si);
-            const bool fill = (patternBar & 3) == 3;
+            const Pattern factory = c.pattern ? Pattern() : factoryPattern(si);
+            const Pattern &pat = c.pattern ? *c.pattern : factory;
+            const bool fill = c.barLock >= 0 ? c.barLock == 1 : (patternBar & 3) == 3;
+            const int b = fill ? 1 : 0;
             Rng r(seed ^ (0x9E3779B9u * (uint32_t)(patternBar + 1)));
             for (int i = 0; i < 4; i++)
                 r.next();
-            const float chaos = clampf(c.chaos * st.chopBias, 0.f, 1.f);
+            const float chaos = clampf(c.chaos * pat.chopBias, 0.f, 1.f);
 
             // rearrange the bar in chunks of two 16ths
             int source[8];
@@ -704,26 +716,9 @@ namespace dnb
 
             for (int l = 0; l < LANES; l++)
             {
-                const char *line = "................";
-                float breakGain = 0.f;
-                bool used = false;
-                if (l <= APACHE)
-                {
-                    breakGain = fill ? st.fillGain[l] : st.breakGain[l];
-                }
-                else
-                {
-                    for (const Part &p : st.parts)
-                    {
-                        if (!p.a)
-                            break;
-                        if (p.lane == l)
-                        {
-                            line = fill && p.b ? p.b : p.a;
-                            used = std::strpbrk(p.a, "123456789") != nullptr;
-                        }
-                    }
-                }
+                const float breakGain = l <= APACHE ? pat.breakGain[b][l] : 0.f;
+                // density adds ghost hits only to the one-shot voices of the groove bar
+                const bool used = l > APACHE && pat.hitCount(0, l) > 0;
                 for (int s = 0; s < STEPS; s++)
                 {
                     const float uDrop = r.uni(), uAdd = r.uni(), uAddVel = r.uni(), uRat = r.uni(),
@@ -735,11 +730,11 @@ namespace dnb
                     if (l <= APACHE)
                     {
                         cell.slice = (patternBar & 1) * 16 + src;
-                        if (breakGain > 0.f && breakHasHit(l, cell.slice))
+                        if (breakGain > 0.f && pat.steps[b][l][src] && breakHasHit(l, cell.slice))
                             cell.vel = breakGain;
                     }
                     else
-                        cell.vel = digit(line[src]);
+                        cell.vel = pat.steps[b][l][src] / 9.f;
                     cell.moved = cell.vel > 0.f && src != s;
 
                     const bool anchor = s == 0 && (l == KICK || l <= APACHE);
@@ -773,6 +768,10 @@ namespace dnb
                 }
             }
             genStyle = si;
+            genPattern = c.pattern;
+            genRevision = c.patternRevision;
+            genLock = c.barLock;
+            fillBar = fill;
             genParams[0] = c.density;
             genParams[1] = c.chaos;
             genParams[2] = c.swing;
@@ -784,7 +783,8 @@ namespace dnb
         bool needsGenerate(const Controls &c) const
         {
             return dirty || c.style != genStyle || c.density != genParams[0] || c.chaos != genParams[1] ||
-                   c.swing != genParams[2] || c.human != genParams[3] || c.drift != genParams[4];
+                   c.swing != genParams[2] || c.human != genParams[3] || c.drift != genParams[4] ||
+                   c.pattern != genPattern || c.patternRevision != genRevision || c.barLock != genLock;
         }
 
         void push(int lane, double wait, float vel, float semi, int slice, bool accent)
@@ -844,6 +844,28 @@ namespace dnb
         void fire(int lane, float vel, float semi, int slice, bool accent, const Controls &c)
         {
             voices[lane].trigger(vel, std::pow(2.f, semi / 12.f), ratio[lane], slice, accent, (float)(stepLen / sr));
+        }
+
+        // The next audible slice of a break, for triggers that do not come from the grid.
+        int nextSlice(int lane)
+        {
+            int slice = 0;
+            for (int n = 0; n < 32; n++)
+            {
+                slice = extSlice[lane];
+                extSlice[lane] = (extSlice[lane] + 1) % 32;
+                if (breakHasHit(lane, slice))
+                    break;
+            }
+            return slice;
+        }
+
+        // Plays one voice once, so it can be heard from the style editor.
+        void audition(int lane, const Controls &c)
+        {
+            if (lane < 0 || lane >= LANES)
+                return;
+            fire(lane, 0.9f, 0.f, lane <= APACHE ? nextSlice(lane) : 0, false, c);
         }
 
         void processClock(const Inputs &in, const Controls &c)
@@ -992,18 +1014,8 @@ namespace dnb
             {
                 if (trigEdge[l].process(in.trigConnected[l] ? in.trig[l] : 0.f))
                 {
-                    int slice = 0;
-                    if (l <= APACHE)
-                    {
-                        // step through the break, skipping silent slices
-                        for (int n = 0; n < 32; n++)
-                        {
-                            slice = extSlice[l];
-                            extSlice[l] = (extSlice[l] + 1) % 32;
-                            if (breakHasHit(l, slice))
-                                break;
-                        }
-                    }
+                    // a break steps through its slices, skipping silent ones
+                    const int slice = l <= APACHE ? nextSlice(l) : 0;
                     const float semi = c.drift * 3.f * hitRng.bi();
                     fire(l, 1.f, semi, slice, false, c);
                 }
