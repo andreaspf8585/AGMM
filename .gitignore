@@ -18,6 +18,8 @@ compileVerbose
 screenshot_sgmm.ps1
 send2git
 update2git
+send2git1
+update2git1
 
 youtube_inject.py
 Gitload_inject.py

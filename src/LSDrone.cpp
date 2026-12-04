@@ -18,22 +18,22 @@
 // LSDrone is a 36 HP cathedral-style drone synthesizer with two detunable
 // oscillators, a resonant low-pass, an LFO, a drift generator, a modulated
 // stereo delay, a reverb with shimmer, an echo, and a final low-pass filter.
-// Each of the 23 main parameters has a dedicated CV input and attenuverter,
-// and the display can show the output waveform, a bar-graph spectrum, or a
+// Each of the 23 main parameters has a dedicated CV input and attenuverter
+// (the knob rotates to show the modulated value), and the display can show the output waveform, a bar-graph spectrum, or a
 // continuous spectrum curve.
 //
 // File structure:
-//   1. LSDroneEngine – the full audio DSP chain (unchanged from the original).
+//   1. LSDroneEngine – the full audio DSP chain.
 //   2. LSDrone module – parameter/CV handling, scope and FFT ring buffers.
 //   3. LSAnalyzer – a small real-FFT analyzer used by the BARS/SPECTRUM views.
 //   4. UI widgets – panel background, display (wave/bars/spectrum), CV-range
-//      toggle cell, and display-mode switch.
+//      toggle cell, display-mode switch, value arcs and CV-following knob.
 //   5. LSDroneWidget – places all controls, jacks and the display.
 //   6. Model registration.
 // ============================================================================
 
 // ============================================================
-// Cathedral Drone engine – UNCHANGED from original
+// Cathedral Drone engine
 // ============================================================
 struct LSDroneEngine
 {
@@ -42,6 +42,27 @@ struct LSDroneEngine
         float phase = 0.0f;
         float freq = 261.63f;
         float fine = 0.0f;
+    };
+    // Schroeder all-pass used for the delay diffusion.
+    struct AllPass
+    {
+        std::vector<float> buf;
+        int idx = 0;
+        void init(int length)
+        {
+            buf.assign(std::max(length, 1), 0.0f);
+            idx = 0;
+        }
+        float process(float x)
+        {
+            const float g = 0.7f;
+            float d = buf[idx];
+            float y = d - g * x;
+            buf[idx] = x + g * y;
+            if (++idx >= (int)buf.size())
+                idx = 0;
+            return y;
+        }
     };
     Oscillator oscA, oscB;
     float sampleRate = 44100.0f;
@@ -78,7 +99,18 @@ struct LSDroneEngine
     float lpfCutoff = 1.0f;
     float lpfReso = 0.0f;
     float lpfState = 0.0f;
-    float lpfState2 = 0.0f;
+
+    // Filter / effect memory (per module instance)
+    float resoIc1 = 0.0f, resoIc2 = 0.0f;
+    AllPass apL[2], apR[2];
+    float shimmerPhase = 0.0f;
+    float washState = 0.0f;
+    float lpfX1L = 0.0f, lpfX2L = 0.0f, lpfY1L = 0.0f, lpfY2L = 0.0f;
+    float lpfX1R = 0.0f, lpfX2R = 0.0f, lpfY1R = 0.0f, lpfY2R = 0.0f;
+
+    // Smoothed values, so that CV steps glide instead of clicking
+    double delayTimeSm = -1.0, modDepthSm = -1.0, echoTimeSm = -1.0;
+    double smoothCoeff = 0.001;
 
     // Constructor: does nothing heavy (buffers allocated in init()).
     LSDroneEngine() {}
@@ -111,6 +143,41 @@ struct LSDroneEngine
         echoLength = (int)(2.0f * sampleRate);
         echoBufferL = new float[echoLength]();
         echoBufferR = new float[echoLength]();
+
+        apL[0].init((int)(0.0071f * sampleRate));
+        apL[1].init((int)(0.0113f * sampleRate));
+        apR[0].init((int)(0.0083f * sampleRate));
+        apR[1].init((int)(0.0137f * sampleRate));
+        filterState = resoIc1 = resoIc2 = washState = 0.0f;
+        lpfX1L = lpfX2L = lpfY1L = lpfY2L = 0.0f;
+        lpfX1R = lpfX2R = lpfY1R = lpfY2R = 0.0f;
+        delayTimeSm = modDepthSm = echoTimeSm = -1.0;
+        smoothCoeff = 1.0 - std::exp(-1.0 / (0.05 * sampleRate)); // 50 ms
+    }
+
+    // Moves `state` toward `target`; jumps there on the first sample.
+    float smooth(double &state, float target)
+    {
+        if (state < 0.0)
+            state = target;
+        else
+            state += smoothCoeff * (target - state);
+        return (float)state;
+    }
+
+    // Reads `delaySamps` (fractional) behind the write index, interpolated.
+    static float readDelay(const float *buf, int length, int writeIdx, float delaySamps)
+    {
+        delaySamps = std::min(std::max(delaySamps, 1.0f), (float)(length - 2));
+        int whole = (int)delaySamps;
+        float frac = delaySamps - (float)whole;
+        int i0 = writeIdx - whole;
+        if (i0 < 0)
+            i0 += length;
+        int i1 = i0 - 1;
+        if (i1 < 0)
+            i1 += length;
+        return buf[i0] + frac * (buf[i1] - buf[i0]);
     }
 
     // Sets oscillator A fine-tune (in semitones).
@@ -123,7 +190,7 @@ struct LSDroneEngine
     void setMix(float v) { mix = v; }
     // Sets the pre-filter cutoff (0..1).
     void setFilterCutoff(float v) { filterCutoff = v; }
-    // Sets the pre-filter resonance (0..1, currently only affects the final LPF).
+    // Sets the pre-filter resonance (0..1).
     void setFilterReso(float v) { filterReso = v; }
     // Sets the LFO rate (Hz).
     void setLfoRate(float v) { lfoRate = v; }
@@ -206,32 +273,35 @@ struct LSDroneEngine
         float cutoffHz = 50.0f + filterCutoff * 4000.0f;
         float g = 1.0f - std::exp(-2.0f * float(M_PI) * cutoffHz / sampleRate);
         filterState += g * (dry - filterState);
-        float filtered = filterState;
+
+        // Resonance: a band-pass peak at the cutoff, added to the low-pass.
+        // At 0 % the result is the plain low-pass.
+        float svfG = std::tan(float(M_PI) * std::min(cutoffHz, 0.45f * sampleRate) / sampleRate);
+        float svfK = 1.0f / (0.7f + filterReso * 9.0f);
+        float a1s = 1.0f / (1.0f + svfG * (svfG + svfK));
+        float a2s = svfG * a1s;
+        float a3s = svfG * a2s;
+        float v3 = dry - resoIc2;
+        float v1 = a1s * resoIc1 + a2s * v3;
+        float v2 = resoIc2 + a2s * resoIc1 + a3s * v3;
+        resoIc1 = 2.0f * v1 - resoIc1;
+        resoIc2 = 2.0f * v2 - resoIc2;
+        float filtered = filterState + filterReso * 2.0f * svfK * v1;
 
         modPhase += modRate / sampleRate;
         if (modPhase >= 1.0f)
             modPhase -= 1.0f;
-        float modTime = modDepth * (std::sin(modPhase * 2.0f * float(M_PI)) * 0.5f + 0.5f);
-        float currentDelaySec = delayTime + modTime * 0.1f;
-        int delaySamps = (int)(currentDelaySec * sampleRate);
-        if (delaySamps < 1)
-            delaySamps = 1;
-        int readIdx = delayIdx - delaySamps;
-        if (readIdx < 0)
-            readIdx += delayLength;
-        float delayedL = delayBufferL[readIdx];
-        float delayedR = delayBufferR[readIdx];
+        float modTime = smooth(modDepthSm, modDepth) * (std::sin(modPhase * 2.0f * float(M_PI)) * 0.5f + 0.5f);
+        float currentDelaySec = smooth(delayTimeSm, delayTime) + modTime * 0.1f;
+        float delaySamps = currentDelaySec * sampleRate;
+        float delayedL = readDelay(delayBufferL, delayLength, delayIdx, delaySamps);
+        float delayedR = readDelay(delayBufferR, delayLength, delayIdx, delaySamps);
 
-        float diffusedL = delayedL, diffusedR = delayedR;
-        if (delayDiffusion > 0.0f)
-        {
-            float apCoeff = 0.5f * delayDiffusion;
-            static float apStateL = 0.0f, apStateR = 0.0f;
-            diffusedL = delayedL + apCoeff * apStateL;
-            apStateL = delayedL - diffusedL;
-            diffusedR = delayedR + apCoeff * apStateR;
-            apStateR = delayedR - diffusedR;
-        }
+        // Diffusion: crossfade the repeats into two all-passes per side
+        float apOutL = apL[1].process(apL[0].process(delayedL));
+        float apOutR = apR[1].process(apR[0].process(delayedR));
+        float diffusedL = delayedL + delayDiffusion * (apOutL - delayedL);
+        float diffusedR = delayedR + delayDiffusion * (apOutR - delayedR);
 
         delayBufferL[delayIdx] = filtered + diffusedL * delayFeedback;
         delayBufferR[delayIdx] = filtered + diffusedR * delayFeedback;
@@ -247,7 +317,6 @@ struct LSDroneEngine
         revBuffer[revIdx] = revIn + damped * revDecay;
         revIdx = (revIdx + 1) % revLength;
 
-        static float shimmerPhase = 0.0f;
         shimmerPhase += 440.0f / sampleRate;
         if (shimmerPhase >= 1.0f)
             shimmerPhase -= 1.0f;
@@ -255,25 +324,20 @@ struct LSDroneEngine
 
         float wet = delayedL * 0.5f + delayedR * 0.5f + revOut * 0.7f + shimmered * 0.5f;
         wet = wet / (1.0f + washMix);
-        static float washState = 0.0f;
         washState += 0.01f * (wet - washState);
-        wet = washState * washMix + dry * (1.0f - washMix);
+        // The direct signal is the filtered one, so Cutoff and Resonance are heard
+        wet = washState * washMix + filtered * (1.0f - washMix);
 
-        int echoSamps = (int)(echoTime * sampleRate);
-        if (echoSamps < 1)
-            echoSamps = 1;
-        int echoRead = echoIdx - echoSamps;
-        if (echoRead < 0)
-            echoRead += echoLength;
-        float echoL = echoBufferL[echoRead];
-        float echoR = echoBufferR[echoRead];
+        float echoSamps = smooth(echoTimeSm, echoTime) * sampleRate;
+        float echoL = readDelay(echoBufferL, echoLength, echoIdx, echoSamps);
+        float echoR = readDelay(echoBufferR, echoLength, echoIdx, echoSamps);
         echoBufferL[echoIdx] = wet + echoL * echoFeedback;
         echoBufferR[echoIdx] = wet + echoR * echoFeedback;
         echoIdx = (echoIdx + 1) % echoLength;
         float echoMixedL = wet * (1.0f - echoMix) + echoL * echoMix;
         float echoMixedR = wet * (1.0f - echoMix) + echoR * echoMix;
 
-        float finalCutoffHz = 50.0f + lpfCutoff * 20000.0f;
+        float finalCutoffHz = std::min(50.0f + lpfCutoff * 20000.0f, 0.45f * sampleRate);
         float w0 = 2.0f * float(M_PI) * finalCutoffHz / sampleRate;
         float cosw0 = std::cos(w0);
         float alpha = std::sin(w0) / (2.0f * (1.0f + lpfReso * 10.0f));
@@ -283,9 +347,6 @@ struct LSDroneEngine
         float a0 = 1.0f + alpha;
         float a1 = -2.0f * cosw0;
         float a2 = 1.0f - alpha;
-
-        static float lpfX1L = 0, lpfX2L = 0, lpfY1L = 0, lpfY2L = 0;
-        static float lpfX1R = 0, lpfX2R = 0, lpfY1R = 0, lpfY2R = 0;
 
         float inL = echoMixedL;
         float outL = (b0 * inL + b1 * lpfX1L + b2 * lpfX2L - a1 * lpfY1L - a2 * lpfY2L) / a0;
@@ -429,6 +490,10 @@ struct LSDrone : Module
 
     LSDroneEngine engine;
 
+    // Knob + CV result per parameter (written by audio thread, read by UI)
+    static const int NUM_CV = 23;
+    float modValue[NUM_CV] = {};
+
     // Scope / meter state (written by audio thread, read by UI)
     float scopeMin[LS_SCOPE_N] = {};
     float scopeMax[LS_SCOPE_N] = {};
@@ -501,6 +566,7 @@ struct LSDrone : Module
 
         for (int i = 0; i < 23; ++i)
             configInput(CV_FINE_A + i, std::string(cvNames[i]) + " CV");
+        resetModValues();
         configInput(CV_A, "V/oct A");
         configInput(CV_B, "V/oct B");
         configOutput(OUTPUT_LEFT, "L out");
@@ -513,22 +579,52 @@ struct LSDrone : Module
         engine.init(APP->engine->getSampleRate());
     }
 
-    // Combines a knob value with its CV and attenuverter, normalises the CV
-    // according to the selected CV range, and clamps to [minV, maxV].
+    // Combines a knob value with its CV and attenuverter and clamps to
+    // [minV, maxV]. The CV is normalised according to the selected CV range
+    // and then scaled to the parameter's full span: at 100 % attenuverter,
+    // 5 V (bipolar mode) or 10 V (unipolar mode) moves across the whole knob.
     float getParamWithCV(ParamId paramId, InputId cvId, ParamId attenId, float minV, float maxV)
     {
-        float knob = params[paramId].getValue();
-        float cv = inputs[cvId].getVoltage();
-        float atten = params[attenId].getValue();
+        float value = params[paramId].getValue();
 
-        float cvScaled;
-        if (cvRangeMode == UNIPOLAR_0_10)
-            cvScaled = cv / 10.0f;
-        else
-            cvScaled = clamp(cv / 5.0f, -1.0f, 1.0f);
+        if (inputs[cvId].isConnected())
+        {
+            float cv = inputs[cvId].getVoltage();
+            float atten = params[attenId].getValue();
 
-        float value = knob + cvScaled * atten;
-        return clamp(value, minV, maxV);
+            float cvScaled;
+            if (cvRangeMode == UNIPOLAR_0_10)
+                cvScaled = clamp(cv / 10.0f, -1.0f, 1.0f);
+            else
+                cvScaled = clamp(cv / 5.0f, -1.0f, 1.0f);
+
+            value = clamp(value + cvScaled * atten * (maxV - minV), minV, maxV);
+        }
+
+        modValue[paramId] = value;
+        return value;
+    }
+
+    // Copies the knob positions into the modulated values.
+    void resetModValues()
+    {
+        for (int i = 0; i < NUM_CV; ++i)
+            modValue[i] = params[i].getValue();
+    }
+
+    // The value the UI shows: knob + CV when patched, else the knob itself.
+    float shownValue(int paramId)
+    {
+        if (paramId < NUM_CV && inputs[CV_FINE_A + paramId].isConnected())
+            return modValue[paramId];
+        return params[paramId].getValue();
+    }
+
+    // While bypassed no CV is applied, so the knobs return to their settings.
+    void processBypass(const ProcessArgs &args) override
+    {
+        Module::processBypass(args);
+        resetModValues();
     }
 
     // Serialises the CV range mode and the display view mode.
@@ -1163,8 +1259,8 @@ namespace
             // Readout row (own row, never over the scope): delay left, wash right,
             // frequency axis labels in between for the analyzer views
             char buf[32];
-            float dly = module ? module->params[LSDrone::PARAM_DELAY_TIME].getValue() : 0.8f;
-            float wash = module ? module->params[LSDrone::PARAM_WASH].getValue() : 0.6f;
+            float dly = module ? module->shownValue(LSDrone::PARAM_DELAY_TIME) : 0.8f;
+            float wash = module ? module->shownValue(LSDrone::PARAM_WASH) : 0.6f;
             snprintf(buf, sizeof(buf), "DLY %4.0fMS", dly * 1000.f);
             agmm::text(vg, 4.f, LS_FOOT_Y, buf, 7.f, agmm::accent(), agmm::ALIGN_L, 0.5f);
             snprintf(buf, sizeof(buf), "WASH %3.0f%%", wash * 100.f);
@@ -1320,6 +1416,8 @@ namespace
     // Bipolar params (FINE A/B, DETUNE, attenuverters) fill from
     // the centre, unipolar ones from the left end; negative bipolar values
     // are drawn warm. The radius is set per knob to suit its size and plate.
+    // With a CV cable patched, the arc follows the modulated value and a
+    // small dot marks where the knob itself is set.
     // ------------------------------------------------------------
     struct LSKnobArcs : TransparentWidget
     {
@@ -1354,7 +1452,21 @@ namespace
 
                 if (!module)
                     continue;
-                float v = module->paramQuantities[k.param]->getScaledValue();
+                engine::ParamQuantity *pq = module->paramQuantities[k.param];
+                const float mn = pq->getMinValue(), mx = pq->getMaxValue();
+                float v = math::rescale(module->shownValue(k.param), mn, mx, 0.f, 1.f);
+
+                // Dot at the knob setting while CV is patched
+                if (k.param < LSDrone::NUM_CV && module->inputs[LSDrone::CV_FINE_A + k.param].isConnected())
+                {
+                    float set = math::rescale(module->params[k.param].getValue(), mn, mx, 0.f, 1.f);
+                    float a = a0 + (a1 - a0) * set;
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, k.pos.x + std::cos(a) * k.radius, k.pos.y + std::sin(a) * k.radius, 1.6f);
+                    nvgFillColor(vg, agmm::bright());
+                    nvgFill(vg);
+                }
+
                 float from = k.bipolar ? 0.5f : 0.f;
                 float lo = std::min(from, v), hi = std::max(from, v);
                 if (hi - lo < 0.004f)
@@ -1366,6 +1478,46 @@ namespace
                 nvgStrokeWidth(vg, 2.f);
                 nvgStroke(vg);
             }
+        }
+    };
+
+    // ------------------------------------------------------------
+    // Knob that rotates with its CV
+    //
+    // Only the drawing is rotated. The parameter keeps the value set by
+    // the user, so dragging, undo and patch saving work as usual.
+    // ------------------------------------------------------------
+    struct LSModKnob : RoundSmallBlackKnob
+    {
+        float shownAngle = 1000.f; // impossible angle: forces the first update
+
+        // The base class rotates to the knob setting here; redo ours next step.
+        void onChange(const ChangeEvent &e) override
+        {
+            RoundSmallBlackKnob::onChange(e);
+            shownAngle = 1000.f;
+        }
+
+        void step() override
+        {
+            RoundSmallBlackKnob::step();
+
+            LSDrone *m = dynamic_cast<LSDrone *>(module);
+            if (!m)
+                return;
+            engine::ParamQuantity *pq = getParamQuantity();
+            float angle = math::rescale(m->shownValue(paramId), pq->getMinValue(), pq->getMaxValue(),
+                                        minAngle, maxAngle);
+            if (std::fabs(angle - shownAngle) < 0.002f)
+                return;
+            shownAngle = angle;
+
+            Vec center = sw->box.getCenter();
+            tw->identity();
+            tw->translate(center);
+            tw->rotate(angle);
+            tw->translate(center.neg());
+            fb->setDirty();
         }
     };
 
@@ -1406,7 +1558,7 @@ struct LSDroneWidget : ModuleWidget
             const float cx = lsColX(col);
             const float cy = LS_ROW_TOP[row] + LS_CTRL_DY;
             const LSCellDef &c = LS_CELLS[i];
-            addParam(createParamCentered<RoundSmallBlackKnob>(Vec(cx, cy), module, c.param));
+            addParam(createParamCentered<LSModKnob>(Vec(cx, cy), module, c.param));
             addInput(createInputCentered<DarkPJ301MPort>(Vec(cx - LS_JACK_DX, cy), module, c.cv));
             addParam(createParamCentered<Trimpot>(Vec(cx + LS_JACK_DX, cy), module, c.attn));
 

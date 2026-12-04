@@ -7,18 +7,28 @@ Source: SickDelay.cpp
 
 ## 1. Overview
 
-`SickDelay` is a 16 HP stereo delay with independent left/right times (or linked), feedback, dry/wet mix, a tone (one-pole lowpass) control, drive saturation, modulation (LFO on both delay times), ping-pong stereo routing, a bitcrusher, freeze, and clock-synced delay times.
+`SickDelay` is a **20 HP (300 × 380 px) stereo plate reverb**, built on the same algorithm as the Plateau module: **Jon Dattorro's 1997 "figure-eight" plate reverb**. Despite the name, it is a reverb, not a delay.
+
+Signal path:
+L + R → DC block → input low-cut / high-cut (HP + LP) → pre-delay
+→ 4 input all-pass diffusers (optional, "DIFF IN")
+→ two cross-coupled tank halves, each:
+all-pass (LFO-modulated) → delay → high/low damp
+→ all-pass (LFO-modulated) → delay,
+with the decay gain in the loop
+→ 7 output taps per side → DC block → wet L / R
+out = dry · input + wet · reverb
+
 
 Key features:
-- Independent L/R delay times (or linked)
-- Clock sync (when a clock is patched, the time knob selects a note division)
-- Feedback, mix, tone, drive
-- Modulation (LFO on delay times)
-- Ping-pong
-- Bitcrusher
-- Freeze
-- Live delay-line timeline display
-- Sync/link/ping-pong/crush state indicators
+- Dattorro figure-eight plate reverb (Plateau-style)
+- Full Plateau control set: DRY, WET, PRE-DLY, SIZE, DECAY, DIFFUSE, IN LOW / IN HIGH damp, RV LOW / RV HIGH damp (tank), MOD SPD / DEPTH / SHAPE, TUNED mode, DIFF IN, FREEZE, CLEAR
+- 7 extra CV inputs (10 V = full range): pre-delay, size, diffusion, decay, mod speed, mod depth, wet
+- Freeze (switch **or** gate) and Clear (momentary button **or** gate, with a 4 ms fade-out / wipe / 4 ms fade-in)
+- Tuned mode: tiny, pitched tank sizes (0.0025 – 0.08)
+- Stereo display: input (dim) and reverb output (bright) as a ~3.5 s scrolling history, L/R meters, pre-delay / size / RT60 estimate / wet readouts, and state chips (FRZ / TUNED / DIFF IN / CLR / MOD)
+- Sample-rate independent (all filters, LFOs and buffer sizes follow the engine sample rate)
+- DSP lives in `namespace sickplate` so class names cannot clash with other module files
 
 ## Module Screenshot
 
@@ -28,169 +38,205 @@ Key features:
 
 ### Main Classes
 
-- `SickDelay`: Core module class inheriting from `rack::Module`
-- `SDPanel`: Static panel artwork
-- `SDDisplay`: Live delay-line timeline display
+- `SickDelay` — core module, inherits from `rack::Module`
+- `SDPanel` — static panel artwork (title, bezel, labelled cells)
+- `SDDisplay` — live input/reverb history display
+- `SickDelayWidget` — `ModuleWidget` that places the controls, switches, LEDs, jacks and display
+- `sickplate::InterpDelay`, `sickplate::Allpass`, `sickplate::OnePoleLP/HP`, `sickplate::TriSawLFO`, `sickplate::Tank`, `sickplate::Dattorro` — DSP
 
 ### Inheritance
 
 - `SickDelay` inherits from `rack::Module`
-- Both UI widgets inherit from `rack::TransparentWidget`
+- `SDPanel`, `SDDisplay` inherit from `rack::TransparentWidget`
+- `SickDelayWidget` inherits from `rack::ModuleWidget`
 
 ### State (grouped)
 
 | Group | Storage |
 |-------|---------|
-| Delay buffers | `float bufferL[96000]`, `bufferR[96000]` |
-| Write heads | `int writePosL`, `writePosR` |
-| Filters | `float lastSampleL`, `lastSampleR` |
-| LFO | `float lfoPhase` |
-| Clock | `dsp::SchmittTrigger clockTrigger`, `float clockTimer`, `clockPeriod`, `bool clockHasEdge, clockValid` |
-| Display | `float peakBins[82]`, `int peakWriteBin, lastBin`, `float dispAgeL, dispAgeR, dispMsL, dispMsR`, `int dispDivL, dispDivR`, `bool dispSync`, `float dispMod, meterL, meterR` |
+| Reverb instance | `sickplate::Dattorro reverb` |
+| Sample rate | `double rvRate` |
+| Control cache | `int ctrlCounter`; `Cache cPre, cInLow, cInHigh, cTime, cDecay, cDiff, cRvLow, cRvHigh, cSpeed, cDepth, cShape, cDiffIn` |
+| Wet level | `float wetAmount` |
+| Freeze | `bool frozenState` |
+| Clear | `dsp::SchmittTrigger clearTrigger`; `int clearState`; `float clearGain` |
+| Display | `float inBins[118]`, `outBins[118]`; `int binWrite, binCount, binLen`; `float binIn, binOut`; `float meterL, meterR`; `float dispPreMs, dispSizePct, dispRt, dispDepth`; `bool dispFrozen, dispTuned, dispDiffuse, dispClearing` |
 
 ## 3. DSP Theory
 
-### Clock sync
+### Pitch-to-Hz mapping
 
-If a clock is patched, the module measures the time between rising edges:
-
-$$
-\text{clockPeriod} \leftarrow \text{clockTimer} \quad (\text{on edge})
-$$
-
-The time knob then selects one of 10 note divisions:
+All damp knobs use a **pitch** value `p ∈ [0, 10]` mapped to Hz:
 
 $$
-\{1/16, 1/8T, 1/8, 1/4T, 1/8., 1/4, 1/4., 1/2, 1/2., 1/1\}
+f(p) = 440 \cdot 2^{\,p - 5}
 $$
 
-The delay time in samples is:
+So `p = 0 → 13.75 Hz`, `p = 5 → 440 Hz`, `p = 10 → 14 080 Hz`.
+
+### InterpDelay
+
+A circular buffer with linear interpolation. `process()` writes `input`, then reads at `wp - cur` with fractional interpolation:
 
 $$
-\text{delaySamples} = \text{clockPeriod} \cdot \text{mult} \cdot f_s
+\text{out} = \text{buf}[\text{rp}] + \varepsilon\,(\text{buf}[\text{rp}-1] - \text{buf}[\text{rp}])
 $$
 
-If the result exceeds the buffer, it's halved until it fits.
+where `err = t − floor(t)`. `tap(i)` reads the sample written `i` samples ago (used for the tank's 7 output taps).
 
-### Free-running time
+### Allpass (Schroeder)
 
-Without a clock, the time knob maps directly to the buffer:
-
-$$
-\text{delaySamples} = \text{knob} \cdot (\text{BUFFER\_SIZE} - 2000)
-$$
-
-### Modulation
-
-A shared LFO modulates both delay times:
+Built on `InterpDelay`:
 
 $$
-\text{delaySamples} \leftarrow \text{delaySamples} + \text{lfo} \cdot 200 \cdot \text{modDepth}
+\text{sum} = \text{in} + \text{delayOut}\cdot g, \quad \text{out} = \text{delayOut} - \text{sum}\cdot g, \quad \text{delayIn} = \text{sum}
 $$
 
-where `lfo = sin(2π * 0.5 * t)` and the modulation is up to ±200 samples (about ±4 ms at 48 kHz).
+### One-pole low-pass / high-pass
 
-### Feedback
+- LP: `b = exp(−2π f / fs)`, `a = 1 − b`, `z = a·in + b·z`, `out = z`
+- HP: `b1 = exp(−2π f / fs)`, `a0 = (1 + b1)/2`, `a1 = −a0`, `y = a0·x + a1·x₁ + b1·y₁`
 
-The delay output is mixed with the feedback:
+Both clamp `f` to `[1, fs/2 − 1]` and re-apply the last cutoff on sample-rate change.
+
+### TriSaw LFO
+
+Adjustable reversal point `r ∈ (0.0001, 0.999)`; `riseRate = 1/r`, `fallRate = −1/(1−r)`. Output is scaled to `[−1, 1]`. Used to modulate the 4 all-pass delays in the tank.
+
+### Tank (Dattorro)
+
+Constants (base rate = 29 761 Hz, Dattorro's rate):
+
+| Left chain | Right chain |
+|------------|-------------|
+| `kLApf1 = 672` | `kRApf1 = 908` |
+| `kLDelay1 = 4453` | `kRDelay1 = 4217` |
+| `kLApf2 = 1800` | `kRApf2 = 2656` |
+| `kLDelay2 = 3720` | `kRDelay2 = 3163` |
+
+Output taps (per side, 7 each): `kTapBase = {266, 2974, 1913, 1996, 1990, 187, 1066}` (scaled by `srScale = fs / 29761`).
+
+LFO base frequencies: `{0.10, 0.15, 0.12, 0.18} Hz`; max excursion `16` samples.
+
+**Signal path (per sample, per channel):**
+
+1. Four LFOs update the four modulated all-pass delays: `d = LFO·excursion + baseDelay`.
+2. `decay = frozen ? 1.0 : decayParam`.
+3. Left chain: `leftSum += leftIn`; through `lApf1`, `lDelay1`, then a damping stage `(lDelay1.out·(1−fade) + LP(lDelay1.out)·fade)`, then `lApf2`, `lDelay2`.
+4. Right chain: same, with `rightSum += rightIn`.
+5. **Cross-coupling**: `rightSum = lDelay2.out·decay`, `leftSum = rDelay2.out·decay`. So the signal alternates sides on each full trip — the figure-eight.
+6. **Output**: 7 taps per side summed (alternating signs) through a 20 Hz DC block, then ×0.5.
+
+The **damping `fade`** is used only for freeze: when frozen it fades the high/low damping filters out of the loop over ~1 s (so the tank becomes a pure delay-line loop with `decay = 1`, giving an infinite hold). When unfrozen it fades them back in over ~1 s.
+
+**Freeze**: `decay → 1`, `fadeDir = −1` (damping bypassed over ~1 s). Output is still DC-blocked, so the loop is stable.
+
+**`setDiffusion(d)`**: gain `g = (d/10)·0.7`, assigned as `lApf1.gain = −g`, `lApf2.gain = +g`, same for R. At `d = 0` all all-passes are transparent; at `d = 10` they have gain ±0.7.
+
+### Dattorro (full reverb)
+
+**Input conditioning (mono feed to the tank):**
+
+1. Each channel through a 20 Hz DC block (`lDC`, `rDC`).
+2. `L + R` → one-pole LP (input high-cut) → one-pole HP (input low-cut).
+3. → pre-delay (0.5 s max).
+4. → four input all-passes (`taps = {141, 107, 379, 277}`, gains `{0.75, 0.75, 0.625, 0.625}`).
+5. `feed = preDelay·(1 − diffIn) + inApf4·diffIn`, where `diffIn ∈ {0,1}` is the DIFF IN switch.
+6. `tank.process(feed, feed, &wetL, &wetR)`.
+
+Note the input diffusers have **fixed** gains; the DIFF IN switch only toggles whether the pre-delay is passed through them. The **tank** diffusion is controlled by the `DIFFUSION` knob.
+
+### Control mapping (in `updateControls()`)
+
+| Control | Mapping |
+|---------|---------|
+| `PREDELAY_PARAM` + CV | `clamp(knob + cv·0.5, 0, 0.5)` s |
+| `IN_LOW_PARAM` | `pitch = 10 − inLow` → `inputHpf` cutoff |
+| `IN_HIGH_PARAM` | `pitch = inHigh` → `inputLpf` cutoff |
+| `SIZE_PARAM` + CV | normal: `timeScale = 0.01 + 3.99·size²`; tuned: `timeScale = 0.0025·2^(5·size)` |
+| `DIFFUSION_PARAM` + CV | `clamp(knob + cv·10, 0, 10)` → tank diffusion |
+| `DECAY_PARAM` + CV | `clamp(knob + cv·0.8999, 0.1, 0.9999)`, then `decayShaped = 2·decay − decay²` |
+| `REV_LOW_PARAM` | `pitch = 10 − rvLow` → tank low-cut |
+| `REV_HIGH_PARAM` | `pitch = rvHigh` → tank high-cut |
+| `MOD_SPEED_PARAM` + CV | `clamp(knob + cv, 0, 1)`, `speedMul = speed²·99 + 1` (1 – 100×) |
+| `MOD_DEPTH_PARAM` + CV | `clamp(knob + cv·16, 0, 16)` → tank mod depth |
+| `MOD_SHAPE_PARAM` | LFO reversal point (0.5 = triangle) |
+| `WET_PARAM` + CV | `clamp(knob + cv, 0, 1)` |
+
+### Decay shaping
 
 $$
-\text{buf}[w] = \text{in} + \text{processed} \cdot \text{feedback}
+\text{decayShaped} = 2\,\text{decay} - \text{decay}^2
 $$
 
-The `processed` term is the delay output after drive + tone:
+So `0.1 → 0.19`, `0.5 → 0.75`, `0.7 → 0.91`, `0.9999 → ~0.9999`.
+
+### RT60 estimate (for display)
+
+Each full figure-eight trip applies `decayShaped` four times. The trip time is `0.7254 s · timeScale`. Then:
 
 $$
-\text{processed} = \tanh(\text{delayed} \cdot (1 + \text{drive}))
+\text{RT60} = \frac{0.7254 \cdot \text{timeScale} \cdot 0.75}{|\log_{10}(\text{decayShaped})|}
 $$
 
-$$
-\text{lastSample} \leftarrow \text{lastSample} + \text{tone} \cdot (\text{processed} - \text{lastSample})
-$$
+If `decayShaped ≥ 0.99995` (≈ infinite decay), the display shows `RT INF`.
 
-### Bitcrusher
+### Freeze / Clear
 
-Quantization to 6 bits:
+- **Freeze** (switch or gate > 2 V): `reverb.freeze(true)` sets `decay → 1` and fades damping out over ~1 s. When unfrozen, `decay → decayParam` and damping fades back in.
+- **Clear** (button or gate): a `dsp::SchmittTrigger` starts a 3-state machine:
+  1. **Fade out** (`clearGain` 1 → 0 over 4 ms, applied to the reverb input)
+  2. **Wipe** (`reverb.clear()`)
+  3. **Fade in** (`clearGain` 0 → 1 over 4 ms)
 
-$$
-\text{delayed} \leftarrow \text{round}(\text{delayed} \cdot 6) / 6
-$$
-
-### Freeze
-
-When frozen, the buffer is attenuated to 0.999 per sample instead of being written with input:
+### Dry / wet mix
 
 $$
-\text{buf}[w] \leftarrow \text{lastSample} \cdot 0.999
+\text{out} = \text{in}\cdot\text{dry} + \text{wet}\cdot\text{wetAmount}
 $$
 
-### Ping-pong
+The dry path is the **ungated** input; the reverb is fed `input·clearGain` only.
 
-When ping-pong is on, the right output is the inverted left:
+### Numerical safety
 
-$$
-\text{outR} = -\text{outL}
-$$
-
-### Output
-
-$$
-\text{out} = \text{crossfade}(\text{in}, \text{wet}, \text{mix})
-$$
+- After `process()`, if `wetL` or `wetR` is non-finite, the reverb is cleared and the wet outputs are zeroed.
+- All filters are bounded; the tank never needs a soft-clip because `decay ≤ 1`, damping removes high frequencies, and the 20 Hz DC blocks prevent accumulation.
 
 ## 4. Parameters and Controls
 
 ### Knobs
 
-| Parameter | Min | Max | Default | Description |
-|-----------|-----|-----|---------|-------------|
-| `TIME_PARAM` | 0 | 1 | 0.5 | Left delay time / division |
-| `TIME_R_PARAM` | 0 | 1 | 0.5 | Right delay time / division |
-| `FEEDBACK_PARAM` | 0 | 1 | 0.5 | Feedback |
-| `MIX_PARAM` | 0 | 1 | 0.5 | Dry/wet |
-| `COLOR_PARAM` | 0.01 | 0.5 | 0.2 | Tone |
-| `DRIVE_PARAM` | 0 | 3 | 0.5 | Drive |
-| `MOD_PARAM` | 0 | 1 | 0.2 | Modulation depth |
+| Parameter | Min | Max | Default | Unit | Description |
+|-----------|-----|-----|---------|------|-------------|
+| `DRY_PARAM` | 0 | 1 | 1 | % | Dry level |
+| `WET_PARAM` | 0 | 1 | 0.5 | % | Wet (reverb) level |
+| `PREDELAY_PARAM` | 0 | 0.5 | 0 | ms | Pre-delay |
+| `IN_LOW_PARAM` | 0 | 10 | 10 | Hz (pitch) | Input low-cut cutoff (10 = off) |
+| `IN_HIGH_PARAM` | 0 | 10 | 10 | Hz (pitch) | Input high-cut cutoff (10 = off) |
+| `SIZE_PARAM` | 0 | 1 | 0.5 | % | Size (tank time scale) |
+| `DIFFUSION_PARAM` | 0 | 10 | 10 | – | Tank diffusion (all-pass gain 0 – 0.7) |
+| `DECAY_PARAM` | 0.1 | 0.9999 | 0.7 | % | Decay |
+| `REV_LOW_PARAM` | 0 | 10 | 10 | Hz (pitch) | Tank low-cut cutoff (10 = off) |
+| `REV_HIGH_PARAM` | 0 | 10 | 10 | Hz (pitch) | Tank high-cut cutoff (10 = off) |
+| `MOD_SPEED_PARAM` | 0 | 1 | 0 | % | Modulation speed (LFO multiplier 1–100×) |
+| `MOD_DEPTH_PARAM` | 0 | 16 | 0.5 | – | Modulation depth (samples) |
+| `MOD_SHAPE_PARAM` | 0 | 1 | 0.5 | % | Modulation shape (LFO reversal point) |
 
-### Switches
+### Switches / Button
 
-| Parameter | Description |
-|-----------|-------------|
-| `PINGPONG_SWITCH` | Ping-pong |
-| `BITCRUSH_SWITCH` | Bitcrusher |
-| `FREEZE_SWITCH` | Freeze |
-| `LINK_SWITCH` | Link L/R time |
-
-### Inputs
-
-| Input | Description |
-|-------|-------------|
-| `LEFT_INPUT` | Left audio |
-| `RIGHT_INPUT` | Right audio |
-| `TIME_CV_INPUT` | Time CV (both channels) |
-| `FREEZE_CV_INPUT` | Freeze gate |
-| `CLOCK_INPUT` | Clock (syncs delay times) |
-
-### Outputs
-
-| Output | Description |
-|--------|-------------|
-| `OUT_L_OUTPUT` | Left |
-| `OUT_R_OUTPUT` | Right |
-
-### Lights
-
-- `FREEZE_LIGHT` — Freeze active
-- `BITCRUSH_LIGHT` — Bitcrusher active
-- `PINGPONG_LIGHT` — Ping-pong active
-- `LINK_LIGHT` — Link active
+| Parameter | LED | Description |
+|-----------|-----|-------------|
+| `FREEZE_SWITCH` | `FREEZE_LIGHT` (violet) | Freeze |
+| `TUNED_SWITCH` | `TUNED_LIGHT` (cyan) | Tuned mode (tiny, pitched sizes) |
+| `DIFFUSE_INPUT_SWITCH` | `DIFFUSE_LIGHT` (cyan) | Input diffusion on/off (default On) |
+| `CLEAR_BUTTON` | `CLEAR_LIGHT` (violet) | Clear (momentary) |
 
 ### Enumerations
 
-- `ParamId`: Time, Feedback, Mix, Color, Drive, Mod, PingPong, Bitcrush, Freeze, TimeR, Link
-- `InputId`: Left, Right, TimeCV, FreezeCV, Clock
-- `OutputId`: OutL, OutR
-- `LightId`: Freeze, Bitcrush, Pingpong, Link
+- `ParamId`: `DRY_PARAM`, `WET_PARAM`, `PREDELAY_PARAM`, `IN_LOW_PARAM`, `IN_HIGH_PARAM`, `SIZE_PARAM`, `DIFFUSION_PARAM`, `DECAY_PARAM`, `REV_LOW_PARAM`, `REV_HIGH_PARAM`, `MOD_SPEED_PARAM`, `MOD_DEPTH_PARAM`, `MOD_SHAPE_PARAM`, `FREEZE_SWITCH`, `CLEAR_BUTTON`, `TUNED_SWITCH`, `DIFFUSE_INPUT_SWITCH`
+- `InputId`: `LEFT_INPUT`, `RIGHT_INPUT`, `FREEZE_GATE_INPUT`, `CLEAR_GATE_INPUT`, `PREDELAY_CV_INPUT`, `SIZE_CV_INPUT`, `DIFFUSION_CV_INPUT`, `DECAY_CV_INPUT`, `MOD_SPEED_CV_INPUT`, `MOD_DEPTH_CV_INPUT`, `WET_CV_INPUT`
+- `OutputId`: `OUT_L_OUTPUT`, `OUT_R_OUTPUT`
+- `LightId`: `FREEZE_LIGHT`, `TUNED_LIGHT`, `DIFFUSE_LIGHT`, `CLEAR_LIGHT`
 
 ## 5. Inputs and Outputs
 
@@ -200,9 +246,15 @@ $$
 |------|------|-------|-------------|
 | `LEFT_INPUT` | Audio | ±10 V | Left (mono if R empty) |
 | `RIGHT_INPUT` | Audio | ±10 V | Right |
-| `TIME_CV_INPUT` | CV | 0–10 V | Time modulation |
-| `FREEZE_CV_INPUT` | Gate | > 2 V | Freeze |
-| `CLOCK_INPUT` | Gate | > 1 V | Clock (syncs time) |
+| `FREEZE_GATE_INPUT` | Gate | > 2 V | Freeze |
+| `CLEAR_GATE_INPUT` | Gate | Schmitt 0.1 / 2 V | Clear |
+| `PREDELAY_CV_INPUT` | CV | 0–10 V (0.5 s) | Pre-delay |
+| `SIZE_CV_INPUT` | CV | 0–10 V | Size |
+| `DIFFUSION_CV_INPUT` | CV | 0–10 V (×10) | Diffusion |
+| `DECAY_CV_INPUT` | CV | 0–10 V (×0.8999) | Decay |
+| `MOD_SPEED_CV_INPUT` | CV | 0–10 V | Modulation speed |
+| `MOD_DEPTH_CV_INPUT` | CV | 0–10 V (×16) | Modulation depth |
+| `WET_CV_INPUT` | CV | 0–10 V | Wet |
 
 ### Outputs
 
@@ -217,116 +269,175 @@ $$
 
 ## 6. Signal Processing Pipeline
 
-1. **Input read** — Mono-normal.
-2. **Freeze state** — Switch OR gate.
-3. **Clock tracking** — Measure period between edges.
-4. **Modulation LFO** — Advance phase.
-5. **Compute delay times** — Clock-synced or free-running.
-6. **Read delay lines** — Interpolate at `writePos - delaySamples`.
-7. **Bitcrush** — If enabled.
-8. **Drive + tone** — tanh + one-pole LP.
-9. **Write delay lines** — Input + processed × feedback (or freeze decay).
-10. **Output** — Wet mix (with ping-pong if enabled), then dry/wet crossfade.
-11. **Meters + display** — Update peaks.
+1. **Sample-rate check** — `initReverb(sr)` if `args.sampleRate != rvRate`.
+2. **Control refresh** — `updateControls()` every 8 samples; CV-add and push changes to the reverb via `Cache` values.
+3. **Input read** — `inL`, `inR`; `dryR = R if connected else L` (mono-normal dry).
+4. **Freeze** — switch OR gate > 2 V → `reverb.freeze(freezeOn)`, update LED and `dispFrozen`.
+5. **Clear** — button (10·param) or gate → Schmitt trigger → 3-state fade-out / wipe / fade-in; `dispClearing`.
+6. **Reverb** — `reverb.process(inL·clearGain, inR·clearGain)`.
+7. **Finite check** — if either wet output is non-finite, `reverb.clear()` and zero the wet.
+8. **Mix** — `outL = inL·dry + wetL·wetAmount`, `outR = dryR·dry + wetR·wetAmount`.
+9. **Meters** — peak decay at ~200 ms.
+10. **Display binning** — peak of `max(|inL|,|inR|)` and of `max(|wetL|,|wetR|)` per 30 ms bin; 118 bins → ~3.5 s history.
 
 ## 7. Important Functions
 
-### `process(const ProcessArgs &args)`
+### `sickplate::InterpDelay::resize(len)` / `setDelayTime(t)` / `process()` / `tap(i)` / `clear()`
 
-The main callback described in §6.
+Delay-line primitives used everywhere in the tank and input section.
 
-### `dataToJson()`, `dataFromJson(json_t*)`
+### `sickplate::Allpass::process()`
 
-No persistence (all params are knob values).
+Schroeder all-pass built on `InterpDelay`.
+
+### `sickplate::Tank::init(sr, maxTimeScale, lfoPadding)`
+
+Sizes all delay lines for `timeScale ≤ maxTimeScale` (4.0 from `Dattorro::init`) and re-applies stored parameters.
+
+### `sickplate::Tank::process(leftIn, rightIn, *leftOut, *rightOut)`
+
+The figure-eight tank (see §3).
+
+### `sickplate::Dattorro::init(sr)`
+
+Resizes pre-delay, 4 input all-passes, pre-delay, tank, resets all filters, and clears state.
+
+### `SickDelay::initReverb(double sr)`
+
+Calls `reverb.init(sr)`, sets `rvRate`, `binLen = max(1, 0.03·sr)`, and resets every control cache so the next `updateControls()` re-pushes all values.
+
+### `SickDelay::onSampleRateChange()`
+
+Calls `initReverb(APP->engine->getSampleRate())`.
+
+### `SickDelay::onReset(const ResetEvent&)`
+
+Calls `reverb.clear()`.
+
+### `SickDelay::updateControls()`
+
+Reads knobs and CVs, applies pitch-to-Hz / shaped-decay / tuned-size mapping, updates caches, and writes changed values into the reverb. Also updates display fields and the RT60 estimate.
+
+### `SickDelay::process(const ProcessArgs&)`
+
+Main audio callback (see §6).
+
+### `SickDelayWidget::appendContextMenu(Menu*)`
+
+Adds "Visit my youtube channel!" (`agmm::addYouTubeLink`) and "Visit my git repo!" (`agmm::addGitLink`).
 
 ## 8. Mathematical Implementation
 
-### Clock-synced delay
+### Pitch to Hz
 
 $$
-\text{delaySamples} = \text{clockPeriod} \cdot \text{mult} \cdot f_s
+f(p) = 440\cdot 2^{\,p-5}
 $$
 
-### Free-running delay
+### Size to tank time scale
+
+Normal mode:
 
 $$
-\text{delaySamples} = \text{knob} \cdot (\text{BUFFER\_SIZE} - 2000)
+\text{timeScale} = 0.01 + 3.99\cdot\text{size}^2 \quad (0.01 \text{–} 4.0)
 $$
 
-### Modulation
+Tuned mode (tiny, pitched):
 
 $$
-\text{delaySamples} \leftarrow \text{delaySamples} + \sin(2\pi f_{\text{LFO}} t) \cdot 200 \cdot \text{modDepth}
+\text{timeScale} = 0.0025\cdot 2^{\,5\cdot\text{size}} \quad (0.0025 \text{–} 0.08)
 $$
 
-### Drive
+### Decay shaping
 
 $$
-\text{processed} = \tanh(\text{delayed} \cdot (1 + \text{drive}))
+\text{decayShaped} = 2\,\text{decay} - \text{decay}^2
 $$
 
-### Tone
+### Tank diffusion
 
 $$
-\text{lastSample} \leftarrow \text{lastSample} + \text{tone} \cdot (\text{processed} - \text{lastSample})
+g = \frac{\text{diffusion}}{10}\cdot 0.7,\quad \text{AP}_{1}.\text{gain} = -g,\quad \text{AP}_{2}.\text{gain} = +g
 $$
 
-### Freeze decay
+### LFO frequencies
 
 $$
-\text{buf}[w] \leftarrow \text{lastSample} \cdot 0.999
+f_i = \{0.10, 0.15, 0.12, 0.18\}\,\text{Hz}\times (s^2\cdot 99 + 1)
 $$
 
-### Feedback write
+where `s ∈ [0, 1]` is the MOD SPEED knob (so the range is 1× – 100×, i.e. 0.10 – 18 Hz base).
+
+### LFO excursion
 
 $$
-\text{buf}[w] = \text{in} + \text{processed} \cdot \text{feedback}
+\text{excursion} = \text{depth}\cdot 16\cdot\frac{f_s}{29761}\ \text{samples}
 $$
 
-### Ping-pong
+### Delay-line read
 
 $$
-\text{outR} = -\text{outL}
+\text{out} = \text{buf}[\text{rp}] + \varepsilon\,(\text{buf}[\text{rp}-1] - \text{buf}[\text{rp}]),\quad \varepsilon = t - \lfloor t\rfloor
+$$
+
+### RT60 estimate
+
+$$
+\text{RT60} = \frac{0.7254 \cdot \text{timeScale} \cdot 0.75}{|\log_{10}(\text{decayShaped})|}
 $$
 
 ### Dry/wet mix
 
 $$
-\text{out} = \text{crossfade}(\text{in}, \text{wet}, \text{mix})
+\text{out} = \text{in}\cdot\text{dry} + \text{wet}\cdot\text{wetAmount}
+$$
+
+### Clear fade
+
+$$
+\text{clearGain} \mathrel{-}= \frac{\Delta t}{0.004} \quad\text{(fade-out)},\qquad
+\text{clearGain} \mathrel{+}= \frac{\Delta t}{0.004} \quad\text{(fade-in)}
+$$
+
+### Freeze fade
+
+$$
+\text{fade} \mathrel{+}= \frac{\text{fadeDir}}{f_s},\quad \text{fade} \in [0, 1],\quad \text{fadeDir} = \begin{cases}-1 & \text{freeze}\\ +1 & \text{unfreeze}\end{cases}
 $$
 
 ## 9. Performance and Optimization
 
 ### CPU Usage
 
-- Per sample: 2 delay reads + 2 drive + 2 tone + 2 writes ≈ 100 flops
-- Display: 82 bins ≈ 200 flops/frame
-- Total: ~100 flops/sample
+- Per sample: 8 delay-line reads/writes + 4 LFOs + 4 one-pole filters + 4 all-passes + 7 output taps × 2 + pre-delay + 4 input all-passes. Roughly 60–100 flops/sample at 48 kHz.
+- Controls refreshed every 8 samples; CV/knob comparison is cheap (`Cache` values).
+- Display binning runs once per 30 ms bin.
 
 ### Memory Allocation
 
-- `bufferL[96000]`, `bufferR[96000]`: 192 K floats ≈ 768 KB
-- No allocation in `process()`
-
-### Buffers
-
-- 96000 × 2 floats
+- Tank: 8 delay lines sized for `timeScale ≤ 4`, plus the 7 output taps and LFO padding. Roughly **2–4 MB** at 48 kHz depending on ratio; no allocation in `process()`.
+- Pre-delay: 0.5 s mono buffer.
+- Input all-passes: 4 short buffers.
+- Display: 2 × 118 floats.
 
 ### Real-time Processing
 
-- All loops bounded
-- No allocation, no blocking
-- Clock trigger is a `dsp::SchmittTrigger` (sample-rate tracking)
+- All loops are bounded.
+- No heap allocation, no blocking, no locks.
+- `dsp::SchmittTrigger` for the clear gate.
 
 ### Thread Safety
 
-- All state written by audio thread, read by UI thread via torn reads
+- Audio thread writes all DSP state and display snapshots (`inBins`, `outBins`, meters, readouts, state booleans).
+- UI thread reads them lock-free; any inconsistency is purely cosmetic (torn read).
 
 ### Numerical Stability
 
-- `tanh` on drive
-- Feedback is not clamped but the input is bounded by ±10 V and the buffer is 96000 samples, so feedback > 1 would eventually blow up — the user must keep feedback < 1 (which is enforced by the knob range)
-- Freeze mode decays the buffer
+- All wet outputs are checked for `std::isfinite`; if the tank diverges, it is cleared and the wet is zeroed.
+- `decay ≤ 1` (freeze holds exactly at 1).
+- Damping filters remove high-frequency energy each repeat.
+- 20 Hz DC blocks at the input and output prevent DC accumulation in the tank.
+- All one-pole filters clamp their cutoff to `[1 Hz, fs/2 − 1]`.
 
 ## 10. Dependencies
 
@@ -334,20 +445,24 @@ $$
 
 - `plugin.hpp` — VCV Rack core
 - `agmm_ui.hpp` — shared AGMM UI helpers
-- `<cmath>`, `<cstdio>`, `<cstring>`, `<algorithm>`
+- `YouTubeLoad.hpp` — adds the YouTube link menu entry
+- `GitLoad.hpp` — adds the Git link menu entry
+- `Knob_arcs.hpp` — shared knob-arc rendering
+- Standard: `<cmath>`, `<cstdio>`, `<cstdint>`, `<cstring>`, `<vector>`, `<algorithm>`
 
 ### External Classes
 
-- `rack::Module`, `rack::TransparentWidget`, `rack::engine::ParamQuantity`
-- `rack::dsp::SchmittTrigger`
-- `agmm::panelBase`, `agmm::bezel`, `agmm::cell`, `agmm::text`, `agmm::screen`, `agmm::plotFrame`, `agmm::sectionHeader`, `agmm::meter`, `agmm::withA`, `agmm::violet`, `agmm::accent`, `agmm::bright`, `agmm::warm`, `agmm::dim`, `agmm::ALIGN_L/C/R`, `agmm::CyanLight`, `agmm::VioletLight`
+- `rack::Module`, `rack::ModuleWidget`, `rack::TransparentWidget`, `rack::dsp::SchmittTrigger`
+- `agmm::panelBase`, `agmm::bezel`, `agmm::cell`, `agmm::text`, `agmm::screen`, `agmm::plotFrame`, `agmm::chip`, `agmm::meter`, `agmm::withA`, `agmm::violet`, `agmm::accent`, `agmm::bright`, `agmm::dim`, `agmm::ALIGN_L/C/R`
+- `agmm::CyanLight`, `agmm::VioletLight`
+- `agmm::addKnobArcs`, `agmm::addYouTubeLink`, `agmm::addGitLink`
+- `RoundSmallBlackKnob`, `CKSS`, `VCVButton`, `SmallLight`, `DarkPJ301MPort`, `ScrewBlack`
+- `rack::math::clamp`
 
 ## 11. Summary
 
-`SickDelay` is a stereo delay with a lot of character options: clock sync, ping-pong, bitcrush, freeze, drive, tone. It's the kind of delay you patch when you want the delay to be more than just an echo — it's an instrument.
+Despite the name, `SickDelay` is a **Dattorro figure-eight plate reverb** — a full port of the Plateau algorithm with the same control set, plus seven CV inputs, freeze and clear. It sounds lush, wide and stereo (the tank's cross-coupling guarantees a wide image even from a mono input), and the `TUNED` mode turns it into a pitched, plate-sized resonator.
 
-The clock sync is the standout feature: when you patch a clock in, the time knob becomes a note-division selector, so you can dial in 1/8, 1/4, 1/8 triplet, etc., and the delay will always be in sync with the rest of your patch. This is essential for rhythmic delays, and it's rare to find in a modular delay module.
+The display shows the input level (dim bars) and the reverb output (bright bars, violet when frozen) as a ~3.5 s scrolling history, with L/R meters, pre-delay / size / RT60 estimate / wet readouts, and state chips (FRZ / TUNED / DIFF IN / CLR / MOD). If the tank ever becomes non-finite, the module self-clears, and the CLEAR button / gate lets you wipe the tails at any time with a graceful 4 ms crossfade.
 
-The display shows the delay line as a timeline with L/R read taps, "now" line, and modulation wobble. The state chips (SYNC, LINK, PNG, CRSH) make it easy to see what's active.
-
-The main limitations are: the bitcrusher is fixed at 6 bits (no parameter), and the modulation LFO is fixed at 0.5 Hz (no rate control). But for a character delay, this is excellent.
+The main limitations are: the input diffusion gains are fixed (only on/off via DIFF IN — the diffusion knob controls the tank, not the input), there's no separate L/R size or decay, and the display's pitch→Hz readouts use a linear approximation, so the actual cutoff at a given knob position is the exponential `440·2^(p−5)` regardless of what the numeric display shows. For a more controlled multi-FX with pitch tracking, look elsewhere; for a beautiful, playable plate reverb with CV over everything that matters, this is exactly right.

@@ -22,10 +22,16 @@
 // stereo routing, plus an input gate and a chain of character effects on the
 // wet path:
 //
-//   in -> input gate -> delay (with time modulation, reverse, cross-mod,
-//   glitch, ring mod, sample-rate reduction, bitcrush, feedback/howl,
-//   freeze) -> drive -> colour LPF -> phase flip / ping-pong -> dry/wet mix
-//   -> out.
+//   in -> input gate -> [+ feedback] -> lo/hi-cut -> 5 V soft-clip -> delay line
+//   -> cubic read (slewed, LFO-modulated time, optional clock sync, reverse)
+//   -> glitch, ring mod, sample-rate reduction, bitcrush -> feedback
+//   (crossfeed, howl) / freeze -> drive -> phase flip -> dry/wet mix -> out.
+//
+//   Surge XT style: exponential delay time (about 4 ms .. 2 s), time changes
+//   glide like a tape delay, crossfeed between channels, a band-limited
+//   feedback loop (the tone control darkens every repeat) and a soft-clipped
+//   delay line. A CLOCK input (one pulse per beat) locks the delay to the
+//   tempo; the TIME L / TIME R knobs then each select a note division.
 //
 // Every switch has a corresponding LED, and the central display shows the
 // entire delay-line contents as a mirrored bar timeline, the current read
@@ -56,15 +62,15 @@ static const float PD_DISP_Y = 34.f;
 static const float PD_DISP_W = 292.f;
 static const float PD_DISP_H = 152.f;
 
-// Side blocks: 2 columns x 3 rows of knob cells
+// Side blocks: 2 columns x 4 rows of knob cells
 static const float PD_LCOL[2] = {36.f, 88.f};
 static const float PD_RCOL[2] = {452.f, 504.f};
 static const float PD_KCELL_W = 48.f;
-static const float PD_KCELL_H = 62.f;
-static const float PD_KTOP[3] = {58.f, 126.f, 194.f};
+static const float PD_KCELL_H = 48.f;
+static const float PD_KTOP[4] = {58.f, 108.f, 158.f, 208.f};
 static const float PD_CAP1_Y = 46.f; // DELAY / FX captions
-// Returns the knob centre y for knob row `row` (0..2).
-static float pdKnobY(int row) { return PD_KTOP[row] + 38.f; }
+// Returns the knob centre y for knob row `row` (0..3).
+static float pdKnobY(int row) { return PD_KTOP[row] + 31.f; }
 
 // Switch row under the display
 static const float PD_SW_TOP = 200.f;
@@ -81,21 +87,53 @@ static const float PD_JACK_H = 52.f;
 static float pdJackY() { return PD_JACK_TOP + 33.f; }
 // Returns the horizontal centre of the six middle columns (CV/switch row).
 static float pdCenterX(int i) { return 148.f + 48.8f * i; } // 6 centre columns
+// Returns the horizontal centre of the seven CV-row columns (CLOCK + 6 CVs).
+static float pdCvX(int i) { return PD_DISP_X + (PD_DISP_W / 7.f) * (i + 0.5f); }
+static const float PD_CV_W = 40.f;
+
+// Clock-sync note divisions (length in beats; the clock input is one pulse
+// per beat / quarter note).
+static const int PD_NDIV = 14;
+static const char *const PD_DIV_NAMES[PD_NDIV] = {"1/32", "1/16T", "1/16", "1/8T", "1/16.", "1/8", "1/4T",
+                                                  "1/8.", "1/4", "1/2T", "1/4.", "1/2", "1/2.", "1 BAR"};
+static const float PD_DIV_BEATS[PD_NDIV] = {0.125f, 1.f / 6.f, 0.25f, 1.f / 3.f, 0.375f, 0.5f, 2.f / 3.f,
+                                            0.75f, 1.f, 4.f / 3.f, 1.5f, 2.f, 3.f, 4.f};
 
 // ------------------------------------------------------------
-// Soft limiter for the feedback path (keeps self-oscillation from blowing up)
+// Delay-line soft clipper (same curve Surge uses: +/-5 V soft clip)
 // ------------------------------------------------------------
-// Soft-limits a feedback sample: linear up to ±8 V, then a tanh shoulder
-// that asymptotes to ±12 V. Non-finite values are replaced by 0.
+// Cubic soft clip: near-linear for small signals, saturating smoothly at
+// +/-5 V (reached at 15 V in). Non-finite values are replaced by 0.
 static inline float pdSoftLimit(float x)
 {
     if (!std::isfinite(x))
         return 0.f;
-    float a = std::fabs(x);
-    if (a <= 8.f)
-        return x;
-    float y = 8.f + 4.f * std::tanh((a - 8.f) / 4.f);
-    return x < 0.f ? -y : y;
+    float n = x * 0.2f;
+    n = n < -3.f ? -3.f : (n > 3.f ? 3.f : n);
+    return 5.f * n * (27.f + n * n) / (27.f + 9.f * n * n);
+}
+
+// Cubic Hermite read from a circular buffer at fractional position pos.
+static inline float pdReadCubic(const std::vector<float> &b, float pos, int n)
+{
+    int i1 = (int)pos;
+    float f = pos - (float)i1;
+    if (i1 >= n)
+        i1 -= n;
+    int i0 = i1 - 1;
+    if (i0 < 0)
+        i0 += n;
+    int i2 = i1 + 1;
+    if (i2 >= n)
+        i2 -= n;
+    int i3 = i2 + 1;
+    if (i3 >= n)
+        i3 -= n;
+    float y0 = b[i0], y1 = b[i1], y2 = b[i2], y3 = b[i3];
+    float c1 = 0.5f * (y2 - y0);
+    float c2 = y0 - 2.5f * y1 + 2.f * y2 - 0.5f * y3;
+    float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * f + c2) * f + c1) * f + y1;
 }
 
 // ------------------------------------------------------------
@@ -105,7 +143,7 @@ struct PsyDelay : Module
 {
     enum ParamId
     {
-        TIME_PARAM,
+        TIME_L_PARAM,
         FEEDBACK_PARAM,
         MIX_PARAM,
         COLOR_PARAM,
@@ -123,6 +161,7 @@ struct PsyDelay : Module
         GATE_THRESH_PARAM,
         SRR_PARAM,
         CROSS_MOD_PARAM,
+        TIME_R_PARAM,
         PARAMS_LEN
     };
     enum InputId
@@ -135,6 +174,7 @@ struct PsyDelay : Module
         RING_CV_INPUT,
         GLITCH_CV_INPUT,
         GATE_CV_INPUT,
+        CLOCK_INPUT,
         INPUTS_LEN
     };
     enum OutputId
@@ -160,12 +200,24 @@ struct PsyDelay : Module
     float sampleRate = 44100.0f;
     size_t bufferSize = 0;
 
-    // Output filter state (for COLOR)
-    float outFilterL = 0.0f, outFilterR = 0.0f;
+    // Feedback-loop filters: 20 Hz high-pass + 2-pole low-pass (TONE)
+    float hpL = 0.f, hpR = 0.f;
+    float lp1L = 0.f, lp2L = 0.f, lp1R = 0.f, lp2R = 0.f;
+    float hpCoef = 0.f, lpCoef = 0.5f, slewCoef = 0.001f;
+    float lastColor = -1.f;
 
-    // LFO / Chaos
+    // Smoothed delay time (samples; < 0 = uninitialised)
+    float delaySmL = -1.f, delaySmR = -1.f;
+
+    // LFO / Chaos (smoothed random)
     float lfoPhase = 0.0f;
-    float chaosState = 0.5f;
+    float chaosTimer = 0.f;
+    float chaosL = 0.f, chaosR = 0.f, chaosTL = 0.f, chaosTR = 0.f;
+
+    // Clock sync
+    rack::dsp::SchmittTrigger clockTrig;
+    float clockCount = 0.f, clockPeriod = 0.5f;
+    bool clockSeen = false, clockValid = false;
 
     // Ring modulator phase
     float ringPhase = 0.0f;
@@ -178,24 +230,25 @@ struct PsyDelay : Module
     float srrCounter = 0.0f;
     float lastWetL = 0.0f, lastWetR = 0.0f;
 
-    // Glitch smoothing
-    float glitchFade = 0.0f;
-    float glitchOldL = 0.0f, glitchOldR = 0.0f;
+    // Glitch: held random jump of the read taps (samples), slewed
+    float glitchOffTarget = 0.f, glitchOffSm = 0.f, glitchSlew = 0.01f;
+    int glitchHoldLeft = 0;
 
     // Input gate
     float gateEnv = 0.f;
     float gateGain = 1.f;
-
-    // Flag to initialise output filter
-    bool filterInitialised = false;
+    bool gateState = true;
 
     // Display data (written by the audio thread, read by the UI thread;
     // a torn read is only cosmetic)
     float peakBins[PD_BINS] = {};
     int peakWriteBin = 0;
     int lastBin = -1;
-    float dispReadAge = 0.2f; // 0 = "now", 1 = oldest sample
+    float dispReadAge = 0.2f;  // left tap: 0 = "now", 1 = oldest sample
+    float dispReadAgeR = 0.2f; // right tap
     float dispMod = 0.f;
+    float dispTimeSecL = 0.25f, dispTimeSecR = 0.25f;
+    int dispDivL = -1, dispDivR = -1; // note division index when clock-synced, else -1
     float glitchFlash = 0.f;
     float meterL = 0.f, meterR = 0.f;
     bool dispGateActive = false, dispGateOpen = true;
@@ -205,24 +258,25 @@ struct PsyDelay : Module
     PsyDelay()
     {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
-        configParam(TIME_PARAM, 0.f, 1.f, 0.5f, "Delay time", " s", 0.f, 1.99f, 0.01f);
-        configParam(FEEDBACK_PARAM, 0.f, 1.2f, 0.8f, "Feedback", "%", 0.f, 100.f);
+        configParam(TIME_L_PARAM, 0.f, 1.f, 0.6f, "Delay time L (note division when CLOCK is patched)", " s", 512.f, 1.f / 256.f, 0.f);
+        configParam(TIME_R_PARAM, 0.f, 1.f, 0.6f, "Delay time R (note division when CLOCK is patched)", " s", 512.f, 1.f / 256.f, 0.f);
+        configParam(FEEDBACK_PARAM, 0.f, 1.2f, 0.5f, "Feedback", "%", 0.f, 100.f);
         configParam(MIX_PARAM, 0.f, 1.f, 0.5f, "Dry/wet", "%", 0.f, 100.f);
-        configParam(COLOR_PARAM, 0.01f, 0.5f, 0.2f, "Tone (low = darker)", "%", 0.f, 200.f);
-        configParam(DRIVE_PARAM, 0.f, 3.f, 1.0f, "Drive (saturation)", "x", 0.f, 1.f, 1.f);
+        configParam(COLOR_PARAM, 0.01f, 0.5f, 0.35f, "Tone: feedback hi-cut (low = darker)", "%", 0.f, 200.f);
+        configParam(DRIVE_PARAM, 0.f, 3.f, 0.f, "Drive (saturation)", "x", 0.f, 1.f, 1.f);
         configParam(MOD_DEPTH_PARAM, 0.f, 1.f, 0.2f, "Mod depth", "%", 0.f, 100.f);
         configSwitch(REVERSE_SWITCH, 0.f, 1.f, 0.f, "Reverse", {"Off", "On"});
         configSwitch(CHAOS_SWITCH, 0.f, 1.f, 0.f, "Chaos LFO", {"Off", "On"});
-        configSwitch(PINGPONG_SWITCH, 0.f, 1.f, 0.f, "Ping-pong", {"Off", "On"});
+        configSwitch(PINGPONG_SWITCH, 0.f, 1.f, 0.f, "Ping-pong (mono in, full crossfeed)", {"Off", "On"});
         configSwitch(BITCRUSH_SWITCH, 0.f, 1.f, 0.f, "Bitcrusher", {"Off", "On"});
         configSwitch(FREEZE_SWITCH, 0.f, 1.f, 0.f, "Freeze", {"Off", "On"});
         configSwitch(PHASE_FLIP_SWITCH, 0.f, 1.f, 0.f, "Phase flip", {"Off", "On"});
-        configParam(HOWL_PARAM, 0.f, 1.f, 0.f, "Howl", "%", 0.f, 100.f);
-        configParam(RING_MOD_PARAM, 0.f, 1.f, 0.f, "Ring mod", "%", 0.f, 100.f);
+        configParam(HOWL_PARAM, 0.f, 1.f, 0.f, "Howl (pushes feedback into self-oscillation)", "%", 0.f, 100.f);
+        configParam(RING_MOD_PARAM, 0.f, 1.f, 0.f, "Ring mod (amount; carrier pitch rises with the knob)", "%", 0.f, 100.f);
         configParam(GLITCH_PARAM, 0.f, 1.f, 0.f, "Glitch", "%", 0.f, 100.f);
-        configParam(GATE_THRESH_PARAM, 0.f, 1.f, 0.f, "Input gate threshold", " V", 0.f, 4.f);
-        configParam(SRR_PARAM, 0.f, 1.f, 0.f, "Sample hold", "%", 0.f, 100.f);
-        configParam(CROSS_MOD_PARAM, 0.f, 1.f, 0.f, "Cross-mod", "%", 0.f, 100.f);
+        configParam(GATE_THRESH_PARAM, 0.f, 1.f, 0.f, "Input gate threshold", " V", 0.f, 5.f);
+        configParam(SRR_PARAM, 0.f, 1.f, 0.f, "Sample-rate reduction (hold 1 to 64 samples)", "%", 0.f, 100.f);
+        configParam(CROSS_MOD_PARAM, 0.f, 1.f, 0.f, "Crossfeed", "%", 0.f, 100.f);
 
         configInput(LEFT_INPUT, "Left (mono if the right input is empty)");
         configInput(RIGHT_INPUT, "Right");
@@ -232,6 +286,7 @@ struct PsyDelay : Module
         configInput(RING_CV_INPUT, "Ring mod CV (0 to 10 V)");
         configInput(GLITCH_CV_INPUT, "Glitch CV (0 to 10 V)");
         configInput(GATE_CV_INPUT, "Gate threshold CV (0 to 10 V)");
+        configInput(CLOCK_INPUT, "Clock (one pulse per beat)");
 
         configOutput(OUT_L_OUTPUT, "Left");
         configOutput(OUT_R_OUTPUT, "Right");
@@ -257,15 +312,20 @@ struct PsyDelay : Module
         delayL.assign(bufferSize, 0.0f);
         delayR.assign(bufferSize, 0.0f);
         writePos = 0;
-        outFilterL = outFilterR = 0.0f;
+        hpL = hpR = lp1L = lp2L = lp1R = lp2R = 0.f;
+        hpCoef = 1.f - expf(-2.f * (float)M_PI * 20.f / sr);
+        slewCoef = 1.f - expf(-1.f / (0.04f * sr)); // ~40 ms glide on time changes
+        lastColor = -1.f;
+        delaySmL = delaySmR = -1.f;
         lfoPhase = 0.0f;
-        chaosState = 0.5f;
+        chaosTimer = 0.f;
+        chaosL = chaosR = chaosTL = chaosTR = 0.f;
         ringPhase = 0.0f;
         srrCounter = 0.0f;
         lastWetL = lastWetR = 0.0f;
-        glitchFade = 0.0f;
-        glitchOldL = glitchOldR = 0.0f;
-        filterInitialised = false;
+        glitchOffTarget = glitchOffSm = 0.f;
+        glitchHoldLeft = 0;
+        glitchSlew = 1.f - expf(-1.f / (0.006f * sr)); // ~6 ms slide into a glitch jump
         for (int i = 0; i < PD_BINS; ++i)
             peakBins[i] = 0.f;
         lastBin = -1;
@@ -278,13 +338,12 @@ struct PsyDelay : Module
         setSampleRate(APP->engine->getSampleRate());
     }
 
-    // Main audio callback: applies the input gate, computes the modulated
-    // delay time (with chaos LFO), reads the (optionally reversed and
-    // cross-modulated) taps, applies glitch/ring mod/SRR/bitcrush to the wet
-    // signal, computes the feedback (with howl), handles freeze, writes into
-    // the delay line, runs drive + tone on the wet output, applies phase
-    // flip/ping-pong and mixes dry/wet, then writes the stereo outputs and
-    // updates the meters and display snapshot.
+    // Main audio callback: input gate, clock measurement, exponential (or
+    // clock-division) delay time with glide, LFO/random time modulation, cubic
+    // reads (optionally reversed), glitch/ring mod/SRR/bitcrush on the wet
+    // signal, crossfeed/ping-pong feedback (with howl), band-limited and
+    // soft-clipped write into the delay line (or freeze), drive, phase flip,
+    // dry/wet mix, then the outputs, meters and display snapshot.
     void process(const ProcessArgs &args) override
     {
         float sr = args.sampleRate;
@@ -295,147 +354,194 @@ struct PsyDelay : Module
         float inR = inputs[RIGHT_INPUT].isConnected() ? inputs[RIGHT_INPUT].getVoltage() : inL;
 
         // ===== 0. Input gate (threshold 0 = always open) =====
-        float gateT = clamp(params[GATE_THRESH_PARAM].getValue() + inputs[GATE_CV_INPUT].getVoltage() / 10.0f, 0.0f, 1.0f) * 4.0f;
-        float lvl = std::max(std::fabs(inL), std::fabs(inR));
-        gateEnv = std::max(lvl, gateEnv * (1.0f - 10.0f * args.sampleTime));
-        bool gateOpen = gateEnv >= gateT;
+        float gateT = clamp(params[GATE_THRESH_PARAM].getValue() + inputs[GATE_CV_INPUT].getVoltage() / 10.0f, 0.0f, 1.0f) * 5.0f;
+        // Level detector: rectified level scaled so a sine reads as its peak; fast attack, ~50 ms release
+        float lvl = std::max(std::fabs(inL), std::fabs(inR)) * 1.5708f;
+        gateEnv += (lvl - gateEnv) * std::min(1.0f, (lvl > gateEnv ? 800.0f : 20.0f) * args.sampleTime);
+        bool gateOpen = gateEnv >= (gateState ? gateT * 0.8f : gateT); // 20% hysteresis
+        gateState = gateOpen;
         gateGain += ((gateOpen ? 1.0f : 0.0f) - gateGain) * std::min(1.0f, 200.0f * args.sampleTime);
         dispGateActive = gateT > 0.001f;
         dispGateOpen = gateOpen;
 
-        // ===== 1. Delay time & modulation =====
-        float timeKnob = params[TIME_PARAM].getValue();
-        float timeCv = inputs[TIME_CV_INPUT].getVoltage() / 10.0f;
-        float time01 = clamp(timeKnob + timeCv, 0.0f, 1.0f);
-        float maxDelaySec = (bufferSize - 1) / sr;
-        float delaySec = 0.01f + time01 * (maxDelaySec - 0.01f);
+        // ===== 1. Clock measurement (one pulse per beat) =====
+        bool clockConnected = inputs[CLOCK_INPUT].isConnected();
+        if (clockConnected)
+        {
+            clockCount += 1.f;
+            if (clockTrig.process(inputs[CLOCK_INPUT].getVoltage(), 0.1f, 1.f))
+            {
+                if (clockSeen)
+                {
+                    float p = clockCount * args.sampleTime;
+                    if (p > 0.002f)
+                    {
+                        if (clockValid && std::fabs(p - clockPeriod) < 0.15f * clockPeriod)
+                            clockPeriod += 0.3f * (p - clockPeriod); // light jitter smoothing
+                        else
+                            clockPeriod = p;
+                        clockValid = true;
+                    }
+                }
+                clockSeen = true;
+                clockCount = 0.f;
+            }
+            if (clockCount > 8.f * sr) // clock stopped: fall back to free time
+            {
+                clockSeen = false;
+                clockValid = false;
+            }
+        }
+        else
+        {
+            clockSeen = clockValid = false;
+            clockCount = 0.f;
+        }
+        bool clocked = clockConnected && clockValid;
 
+        // ===== 2. Delay times L / R (exponential, or clock division) + glide =====
+        float timeCv = inputs[TIME_CV_INPUT].getVoltage() / 10.0f; // CV moves both channels
+        const int n = (int)bufferSize;
+        const float bs = (float)bufferSize;
+        const float maxDelaySec = (bs - 4.f) / sr;
+        // Returns the target delay in samples for a knob value; sets divOut to the
+        // note division index when clocked (else -1).
+        auto pickTime = [&](float knob, int &divOut) {
+            float t = clamp(knob + timeCv, 0.0f, 1.0f);
+            float sec;
+            if (clocked)
+            {
+                divOut = std::min((int)(t * PD_NDIV), PD_NDIV - 1);
+                sec = clockPeriod * PD_DIV_BEATS[divOut];
+                while (sec > maxDelaySec) // too long for the 2 s buffer: halve
+                    sec *= 0.5f;
+                while (sec < 0.002f)
+                    sec *= 2.f;
+            }
+            else
+            {
+                divOut = -1;
+                sec = std::min(exp2f(-8.f + 9.f * t), maxDelaySec); // ~3.9 ms .. 2 s
+            }
+            return sec * sr;
+        };
+        int divL, divR;
+        float targetL = pickTime(params[TIME_L_PARAM].getValue(), divL);
+        float targetR = pickTime(params[TIME_R_PARAM].getValue(), divR);
+        if (delaySmL < 0.f)
+            delaySmL = targetL;
+        else
+            delaySmL += (targetL - delaySmL) * slewCoef; // tape-style pitch glide
+        if (delaySmR < 0.f)
+            delaySmR = targetR;
+        else
+            delaySmR += (targetR - delaySmR) * slewCoef;
+        dispTimeSecL = delaySmL / sr;
+        dispTimeSecR = delaySmR / sr;
+        dispDivL = divL;
+        dispDivR = divR;
+
+        // ===== 3. Modulation (sine LFO or smoothed random), R is decorrelated =====
         bool chaosMode = params[CHAOS_SWITCH].getValue() > 0.5f;
         lights[CHAOS_LIGHT].setBrightness(chaosMode ? 1.0f : 0.0f);
         float modDepth = params[MOD_DEPTH_PARAM].getValue();
-        float modSignal;
+        float modL, modR;
         if (chaosMode)
         {
-            chaosState = 3.9f * chaosState * (1.0f - chaosState);
-            modSignal = (chaosState - 0.5f) * 2.0f;
+            chaosTimer += 1.5f * args.sampleTime;
+            if (chaosTimer >= 1.f)
+            {
+                chaosTimer -= 1.f;
+                chaosTL = dist(rng) * 2.f - 1.f;
+                chaosTR = dist(rng) * 2.f - 1.f;
+            }
+            float sl = std::min(1.f, 4.f * args.sampleTime);
+            chaosL += (chaosTL - chaosL) * sl;
+            chaosR += (chaosTR - chaosR) * sl;
+            modL = chaosL;
+            modR = chaosR;
         }
         else
         {
-            lfoPhase += 0.5f * args.sampleTime;
-            if (lfoPhase > 1.0f)
+            lfoPhase += 0.6f * args.sampleTime;
+            if (lfoPhase >= 1.0f)
                 lfoPhase -= 1.0f;
-            modSignal = sinf(2.0f * M_PI * lfoPhase);
+            modL = sinf(2.0f * (float)M_PI * lfoPhase);
+            modR = sinf(2.0f * (float)M_PI * (lfoPhase + 0.25f));
         }
-        dispMod = modSignal * modDepth;
-        float delayMod = modSignal * modDepth * 0.05f;
-        float delaySamples = delaySec * sr * (1.0f + delayMod);
-        delaySamples = clamp(delaySamples, 1.0f, (float)(bufferSize - 1));
+        dispMod = modL * modDepth;
+        float dL = clamp(delaySmL * (1.0f + modL * modDepth * 0.03f), 2.0f, bs - 4.f);
+        float dR = clamp(delaySmR * (1.0f + modR * modDepth * 0.03f), 2.0f, bs - 4.f);
 
-        // ===== 2. Read position (with Reverse) =====
+        // ===== 3b. Glitch: random held jumps of both read taps (tape-stutter style) =====
+        float glitchAmount = clamp(params[GLITCH_PARAM].getValue() + inputs[GLITCH_CV_INPUT].getVoltage() / 10.0f, 0.0f, 1.0f);
+        if (glitchHoldLeft > 0)
+        {
+            if (--glitchHoldLeft == 0)
+                glitchOffTarget = 0.f; // jump back
+        }
+        else if (glitchAmount > 0.f && dist(rng) < glitchAmount * 8.f * args.sampleTime) // up to ~8 events/s
+        {
+            glitchOffTarget = (dist(rng) * 2.f - 1.f) * glitchAmount * 0.5f * bs; // +/- up to 1 s
+            glitchHoldLeft = (int)((0.03f + 0.27f * dist(rng)) * sr);             // 30..300 ms
+            glitchFlash = 1.f;
+        }
+        glitchOffSm += (glitchOffTarget - glitchOffSm) * glitchSlew;
+        glitchFlash = std::max(0.f, glitchFlash - 4.f * args.sampleTime);
+        dL = clamp(dL + glitchOffSm, 2.0f, bs - 4.f);
+        dR = clamp(dR + glitchOffSm, 2.0f, bs - 4.f);
+
+        // ===== 4. Read positions (with Reverse) + cubic interpolation =====
         bool reverse = params[REVERSE_SWITCH].getValue() > 0.5f;
         lights[REVERSE_LIGHT].setBrightness(reverse ? 1.0f : 0.0f);
-        float readPos;
-        if (reverse)
-        {
-            readPos = (float)writePos + delaySamples;
-            while (readPos >= bufferSize)
-                readPos -= bufferSize;
-        }
-        else
-        {
-            readPos = (float)writePos - delaySamples;
-            while (readPos < 0)
-                readPos += bufferSize;
-        }
+        auto wrapPos = [bs](float p) {
+            while (p < 0.f)
+                p += bs;
+            while (p >= bs)
+                p -= bs;
+            return p;
+        };
+        float readPos = wrapPos(reverse ? (float)writePos + dL : (float)writePos - dL);
+        float readPosR = wrapPos(reverse ? (float)writePos + dR : (float)writePos - dR);
         {
             float age = (float)writePos - readPos;
             if (age < 0.f)
-                age += (float)bufferSize;
-            dispReadAge = age / (float)bufferSize;
+                age += bs;
+            dispReadAge = age / bs;
+            float ageR = (float)writePos - readPosR;
+            if (ageR < 0.f)
+                ageR += bs;
+            dispReadAgeR = ageR / bs;
         }
+        float wetRawL = pdReadCubic(delayL, readPos, n);
+        float wetRawR = pdReadCubic(delayR, readPosR, n);
 
-        // ===== 3. Cross-modulation (right channel offset) =====
-        float crossMod = params[CROSS_MOD_PARAM].getValue();
-        float crossOffset = crossMod * (delayL[writePos] * 0.002f * sr);
-        float readPosR = readPos + crossOffset;
-        while (readPosR >= bufferSize)
-            readPosR -= bufferSize;
-        while (readPosR < 0)
-            readPosR += bufferSize;
-
-        // Linear interpolation (left)
-        int idxL1 = (int)readPos;
-        int idxL2 = (idxL1 + 1) % bufferSize;
-        float frac = readPos - idxL1;
-        float wetRawL = (1.0f - frac) * delayL[idxL1] + frac * delayL[idxL2];
-
-        // Linear interpolation (right)
-        int idxR1 = (int)readPosR;
-        int idxR2 = (idxR1 + 1) % bufferSize;
-        float fracR = readPosR - idxR1;
-        float wetRawR = (1.0f - fracR) * delayR[idxR1] + fracR * delayR[idxR2];
-
-        // ===== 4. Glitch with smoothing =====
-        float glitchAmount = params[GLITCH_PARAM].getValue();
-        float glitchCv = inputs[GLITCH_CV_INPUT].getVoltage() / 10.0f;
-        glitchAmount = clamp(glitchAmount + glitchCv, 0.0f, 1.0f);
-        if (glitchAmount > 0.0f && dist(rng) < glitchAmount * 0.01f)
-        {
-            int jump = (int)(dist(rng) * bufferSize * glitchAmount);
-            readPos = fmodf(readPos + jump, (float)bufferSize);
-            if (readPos < 0)
-                readPos += bufferSize;
-            readPosR = fmodf(readPosR + jump, (float)bufferSize);
-            if (readPosR < 0)
-                readPosR += bufferSize;
-            glitchOldL = wetRawL;
-            glitchOldR = wetRawR;
-            glitchFade = 1.0f;
-            glitchFlash = 1.0f;
-            idxL1 = (int)readPos;
-            idxL2 = (idxL1 + 1) % bufferSize;
-            frac = readPos - idxL1;
-            wetRawL = (1.0f - frac) * delayL[idxL1] + frac * delayL[idxL2];
-            idxR1 = (int)readPosR;
-            idxR2 = (idxR1 + 1) % bufferSize;
-            fracR = readPosR - idxR1;
-            wetRawR = (1.0f - fracR) * delayR[idxR1] + fracR * delayR[idxR2];
-        }
-        // Crossfade over ~2 ms to avoid clicks
-        if (glitchFade > 0.0f)
-        {
-            float fade = glitchFade;
-            wetRawL = wetRawL * (1.0f - fade) + glitchOldL * fade;
-            wetRawR = wetRawR * (1.0f - fade) + glitchOldR * fade;
-            glitchFade -= args.sampleTime / 0.002f;
-            if (glitchFade < 0.0f)
-                glitchFade = 0.0f;
-        }
-        glitchFlash = std::max(0.f, glitchFlash - 4.f * args.sampleTime);
-
-        // ===== 5. Ring modulation (softer carrier) =====
+        // ===== 5. Ring modulation =====
         float ringAmount = params[RING_MOD_PARAM].getValue();
         float ringCv = inputs[RING_CV_INPUT].getVoltage() / 10.0f;
         ringAmount = clamp(ringAmount + ringCv, 0.0f, 1.0f);
         if (ringAmount > 0.0f)
         {
-            ringPhase += 2.0f * M_PI * 50.0f * args.sampleTime;
-            if (ringPhase > 2.0f * M_PI)
-                ringPhase -= 2.0f * M_PI;
+            // Carrier sweeps 55 Hz .. 1.76 kHz with the knob; the effect fades in over the first quarter
+            float ringHz = 55.0f * exp2f(ringAmount * 5.0f);
+            ringPhase += 2.0f * (float)M_PI * ringHz * args.sampleTime;
+            if (ringPhase > 2.0f * (float)M_PI)
+                ringPhase -= 2.0f * (float)M_PI;
             float carrier = sinf(ringPhase);
-            wetRawL = wetRawL * (1.0f - ringAmount * 0.5f) + wetRawL * carrier * ringAmount;
-            wetRawR = wetRawR * (1.0f - ringAmount * 0.5f) + wetRawR * carrier * ringAmount;
+            float ringMix = std::min(1.0f, ringAmount * 4.0f);
+            wetRawL = wetRawL * (1.0f - ringMix) + wetRawL * carrier * ringMix;
+            wetRawR = wetRawR * (1.0f - ringMix) + wetRawR * carrier * ringMix;
         }
 
         // ===== 6. Sample rate reduction (disabled by default) =====
         float srr = params[SRR_PARAM].getValue();
         if (srr > 0.0f)
         {
-            float step = 1.0f / (1.0f + srr * 99.0f);
-            srrCounter += args.sampleTime;
+            float step = exp2f(srr * 6.0f); // hold each sample for 1 .. 64 samples
+            srrCounter += 1.0f;
             if (srrCounter >= step)
             {
-                srrCounter = 0.0f;
+                srrCounter -= step;
                 lastWetL = wetRawL;
                 lastWetR = wetRawR;
             }
@@ -456,22 +562,54 @@ struct PsyDelay : Module
             wetRawR = roundf(wetRawR * bits) / bits;
         }
 
-        // ===== 8. Feedback (using raw delay output) =====
+        // ===== 8. Feedback with crossfeed / ping-pong (and howl) =====
         float feedback = params[FEEDBACK_PARAM].getValue();
         float howl = params[HOWL_PARAM].getValue();
         float howlCv = inputs[HOWL_CV_INPUT].getVoltage() / 10.0f;
         howl = clamp(howl + howlCv, 0.0f, 1.0f);
-        float feedbackAmount = feedback + howl * 0.2f;
-        float howlSignal = tanhf(wetRawL * howl * 2.0f);
-        feedbackAmount += howlSignal * 0.1f;
+        float feedbackAmount = feedback + howl * 0.5f; // up to 1.7: the 5 V soft clip holds it as a howl
 
-        // ===== 9. Freeze =====
+        bool pingpong = params[PINGPONG_SWITCH].getValue() > 0.5f;
+        lights[PINGPONG_LIGHT].setBrightness(pingpong ? 1.0f : 0.0f);
+        float cf = pingpong ? 1.0f : params[CROSS_MOD_PARAM].getValue();
+        float fbL = feedbackAmount * ((1.f - cf) * wetRawL + cf * wetRawR);
+        float fbR = feedbackAmount * ((1.f - cf) * wetRawR + cf * wetRawL);
+
+        float inWL = inL * gateGain;
+        float inWR = inR * gateGain;
+        if (pingpong) // mono sum into the left line; repeats bounce L -> R -> L
+        {
+            inWL = 0.5f * (inWL + inWR);
+            inWR = 0.f;
+        }
+
+        // ===== 9. Feedback-loop band-limiting: 20 Hz HP + 2-pole LP (TONE) =====
+        float color = params[COLOR_PARAM].getValue();
+        if (color != lastColor)
+        {
+            lastColor = color;
+            float t01 = clamp((color - 0.01f) / 0.49f, 0.f, 1.f);
+            float fc = std::min(250.f * powf(80.f, t01), 0.45f * sr); // 250 Hz .. 20 kHz
+            lpCoef = 1.f - expf(-2.f * (float)M_PI * fc / sr);
+        }
+        float wL = inWL + fbL;
+        float wR = inWR + fbR;
+        hpL += hpCoef * (wL - hpL);
+        hpR += hpCoef * (wR - hpR);
+        wL -= hpL;
+        wR -= hpR;
+        lp1L += lpCoef * (wL - lp1L);
+        lp2L += lpCoef * (lp1L - lp2L);
+        lp1R += lpCoef * (wR - lp1R);
+        lp2R += lpCoef * (lp1R - lp2R);
+
+        // ===== 10. Freeze / write (soft-clipped delay line) =====
         bool freeze = (params[FREEZE_SWITCH].getValue() > 0.5f) || (inputs[FREEZE_CV_INPUT].getVoltage() > 1.0f);
         lights[FREEZE_LIGHT].setBrightness(freeze ? 1.0f : 0.0f);
         if (!freeze)
         {
-            delayL[writePos] = pdSoftLimit(inL * gateGain + wetRawL * feedbackAmount);
-            delayR[writePos] = pdSoftLimit(inR * gateGain + wetRawR * feedbackAmount);
+            delayL[writePos] = pdSoftLimit(lp2L);
+            delayR[writePos] = pdSoftLimit(lp2R);
         }
         else
         {
@@ -497,46 +635,20 @@ struct PsyDelay : Module
 
         writePos = (writePos + 1) % bufferSize;
 
-        // ===== 10. Output processing: Drive (saturation) then Color (LPF) =====
+        // ===== 11. Output: drive (level-preserving tanh), phase flip =====
         float drive = params[DRIVE_PARAM].getValue() + 1.0f;
-        float color = params[COLOR_PARAM].getValue();
-        float satL = tanhf(wetRawL * drive);
-        float satR = tanhf(wetRawR * drive);
+        float outL = 5.f * tanhf(wetRawL * drive * 0.2f) / drive;
+        float outR = 5.f * tanhf(wetRawR * drive * 0.2f) / drive;
 
-        if (!filterInitialised && (fabs(satL) > 0.001f || fabs(satR) > 0.001f))
-        {
-            outFilterL = satL;
-            outFilterR = satR;
-            filterInitialised = true;
-        }
-        else
-        {
-            outFilterL += color * (satL - outFilterL);
-            outFilterR += color * (satR - outFilterR);
-        }
-        float processedL = outFilterL;
-        float processedR = outFilterR;
-
-        // ===== 11. Phase Flip & Ping-Pong =====
         bool phaseFlip = params[PHASE_FLIP_SWITCH].getValue() > 0.5f;
         lights[PHASE_FLIP_LIGHT].setBrightness(phaseFlip ? 1.0f : 0.0f);
-        bool pingpong = params[PINGPONG_SWITCH].getValue() > 0.5f;
-        lights[PINGPONG_LIGHT].setBrightness(pingpong ? 1.0f : 0.0f);
-
-        float outL = processedL;
-        float outR = processedR;
-        if (pingpong)
-            outR = -processedL;
         if (phaseFlip)
             outR = -outR;
 
-        // ===== 12. Dry/Wet mix with 1% dry bleed at full wet =====
+        // ===== 12. Dry/Wet mix (linear, like Surge) =====
         float mix = params[MIX_PARAM].getValue();
-        float dryAmount = 1.0f - mix;
-        if (mix >= 0.999f)
-            dryAmount = 0.01f;
-        float finalL = inL * dryAmount + outL * mix;
-        float finalR = inR * dryAmount + outR * mix;
+        float finalL = inL * (1.0f - mix) + outL * mix;
+        float finalR = inR * (1.0f - mix) + outR * mix;
 
         outputs[OUT_L_OUTPUT].setVoltage(finalL);
         outputs[OUT_R_OUTPUT].setVoltage(finalR);
@@ -588,13 +700,12 @@ namespace
             caption(vg, 12.f, 100.f, PD_CAP1_Y, "DELAY");
             caption(vg, 428.f, 100.f, PD_CAP1_Y, "FX");
 
-            const char *leftNames[6] = {"TIME", "FEEDBACK", "MIX", "TONE", "DRIVE", "MOD"};
-            const char *rightNames[6] = {"HOWL", "RING", "GLITCH", "GATE", "SRR", "CROSS"};
-            for (int i = 0; i < 6; ++i)
-            {
+            const char *leftNames[8] = {"TIME L", "TIME R", "FEEDBACK", "CROSS", "MIX", "TONE", "DRIVE", "MOD"};
+            const char *rightNames[5] = {"HOWL", "RING", "GLITCH", "GATE", "SRR"};
+            for (int i = 0; i < 8; ++i)
                 ag::cell(vg, PD_LCOL[i % 2], PD_KTOP[i / 2], PD_KCELL_W, PD_KCELL_H, leftNames[i]);
+            for (int i = 0; i < 5; ++i)
                 ag::cell(vg, PD_RCOL[i % 2], PD_KTOP[i / 2], PD_KCELL_W, PD_KCELL_H, rightNames[i]);
-            }
 
             // ---- switch row ----
             const char *sw[6] = {"REVERSE", "CHAOS", "PINGPONG", "CRUSH", "PHASE", "FREEZE"};
@@ -608,9 +719,9 @@ namespace
 
             ag::cell(vg, PD_LCOL[0], PD_JACK_TOP, PD_KCELL_W, PD_JACK_H, "L IN");
             ag::cell(vg, PD_LCOL[1], PD_JACK_TOP, PD_KCELL_W, PD_JACK_H, "R IN");
-            const char *cv[6] = {"TIME CV", "HOWL CV", "RING CV", "GLT CV", "GATE CV", "FRZ GATE"};
-            for (int i = 0; i < 6; ++i)
-                ag::cell(vg, pdCenterX(i), PD_JACK_TOP, PD_SW_W, PD_JACK_H, cv[i]);
+            const char *cv[7] = {"CLOCK", "TIME CV", "HOWL CV", "RING CV", "GLT CV", "GATE CV", "FRZ GATE"};
+            for (int i = 0; i < 7; ++i)
+                ag::cell(vg, pdCvX(i), PD_JACK_TOP, PD_CV_W, PD_JACK_H, cv[i]);
             ag::cell(vg, PD_RCOL[0], PD_JACK_TOP, PD_KCELL_W, PD_JACK_H, "OUT L", true);
             ag::cell(vg, PD_RCOL[1], PD_JACK_TOP, PD_KCELL_W, PD_JACK_H, "OUT R", true);
 
@@ -720,7 +831,8 @@ namespace
             // ---- gather state (live, or a sample scene in the module browser) ----
             float ord[PD_BINS];
             float readAge, mod, glf, mL, mR;
-            float timeMs, fb, mix, drive, glitch, ring, srr;
+            int divL = -1, divR = -1;
+            float readAgeR, timeMsL, timeMsR, fb, mix, drive, glitch, ring, srr;
             bool frz, rev, chs, png, crush, phs, gAct, gOpen;
 
             if (module)
@@ -729,12 +841,15 @@ namespace
                 for (int i = 0; i < PD_BINS; ++i)
                     ord[i] = module->peakBins[(wb + 1 + i) % PD_BINS];
                 readAge = module->dispReadAge;
+                readAgeR = module->dispReadAgeR;
                 mod = module->dispMod;
                 glf = module->glitchFlash;
                 mL = module->meterL;
                 mR = module->meterR;
-                float tk = module->params[PsyDelay::TIME_PARAM].getValue();
-                timeMs = (0.01f + tk * 1.99f) * 1000.f;
+                timeMsL = module->dispTimeSecL * 1000.f;
+                timeMsR = module->dispTimeSecR * 1000.f;
+                divL = module->dispDivL;
+                divR = module->dispDivR;
                 fb = module->params[PsyDelay::FEEDBACK_PARAM].getValue();
                 mix = module->params[PsyDelay::MIX_PARAM].getValue();
                 drive = module->params[PsyDelay::DRIVE_PARAM].getValue() + 1.f;
@@ -758,11 +873,14 @@ namespace
                     ord[i] = 4.f * std::exp(-age * 0.022f) * (0.35f + 0.65f * std::fabs(std::sin(age * 0.33f)));
                 }
                 readAge = 0.25f;
+                readAgeR = 0.125f;
                 mod = 0.3f;
                 glf = 0.f;
                 mL = 3.f;
                 mR = 2.4f;
-                timeMs = 500.f;
+                timeMsL = 500.f;
+                timeMsR = 250.f;
+                divL = divR = -1;
                 fb = 0.8f;
                 mix = 0.5f;
                 drive = 2.f;
@@ -806,6 +924,15 @@ namespace
             nvgLineTo(vg, tx + 0.5f, Y0 + TH);
             nvgStrokeColor(vg, nvgRGB(0xd8, 0xb0, 0xff));
             nvgStrokeWidth(vg, 1.3f);
+            nvgStroke(vg);
+
+            // Right-channel tap (thin cyan line)
+            float txR = X0 + (1.f - std::min(std::max(readAgeR, 0.f), 1.f)) * TW;
+            nvgBeginPath(vg);
+            nvgMoveTo(vg, txR + 0.5f, Y0);
+            nvgLineTo(vg, txR + 0.5f, Y0 + TH);
+            nvgStrokeColor(vg, ag::accent());
+            nvgStrokeWidth(vg, 1.f);
             nvgStroke(vg);
 
             if (glf > 0.02f)
@@ -858,7 +985,10 @@ namespace
 
             // ---- header readouts ----
             char buf[64];
-            snprintf(buf, sizeof(buf), "TIME %.0f MS", timeMs);
+            if (divL >= 0)
+                snprintf(buf, sizeof(buf), "L %s  R %s", PD_DIV_NAMES[divL], PD_DIV_NAMES[divR]);
+            else
+                snprintf(buf, sizeof(buf), "L %.0f  R %.0f MS", timeMsL, timeMsR);
             ag::text(vg, 10.f, 8.f, buf, 7.f, ag::accent(), ag::ALIGN_L, 0.5f);
             snprintf(buf, sizeof(buf), "FB %.0f%%", fb * 100.f);
             ag::text(vg, W / 2.f, 8.f, buf, 7.f, ag::accent(), ag::ALIGN_C, 0.5f);
@@ -880,16 +1010,16 @@ namespace
 } // namespace
 
 // ------------------------------------------------------------
-// Widget: adds the static panel, screws, the live display, the twelve knobs
-// (six delay + six FX), the six switches with their LEDs, and the
+// Widget: adds the static panel, screws, the live display, the thirteen knobs
+// (eight delay + five FX), the six switches with their LEDs, and the
 // input/CV/output jacks.
 // ------------------------------------------------------------
 struct PsyDelayWidget : ModuleWidget
 {
     // Builds the widget tree: static background, screws, display, the six
-    // left delay knobs and six right FX knobs, the six switches each with a
+    // eight left delay knobs and five right FX knobs, the six switches each with a
     // status LED (violet for freeze, cyan otherwise), and the L/R inputs,
-    // six CV/gate inputs, and L/R outputs.
+    // clock + six CV/gate inputs, and L/R outputs.
     PsyDelayWidget(PsyDelay *module)
     {
         setModule(module);
@@ -905,16 +1035,15 @@ struct PsyDelayWidget : ModuleWidget
         addChild(new PDDisplayWidget(module));
 
         // ---- left / right knobs ----
-        const int leftIds[6] = {PsyDelay::TIME_PARAM, PsyDelay::FEEDBACK_PARAM, PsyDelay::MIX_PARAM,
-                                PsyDelay::COLOR_PARAM, PsyDelay::DRIVE_PARAM, PsyDelay::MOD_DEPTH_PARAM};
-        const int rightIds[6] = {PsyDelay::HOWL_PARAM, PsyDelay::RING_MOD_PARAM, PsyDelay::GLITCH_PARAM,
-                                 PsyDelay::GATE_THRESH_PARAM, PsyDelay::SRR_PARAM, PsyDelay::CROSS_MOD_PARAM};
-        for (int i = 0; i < 6; ++i)
-        {
+        const int leftIds[8] = {PsyDelay::TIME_L_PARAM, PsyDelay::TIME_R_PARAM, PsyDelay::FEEDBACK_PARAM,
+                                PsyDelay::CROSS_MOD_PARAM, PsyDelay::MIX_PARAM, PsyDelay::COLOR_PARAM,
+                                PsyDelay::DRIVE_PARAM, PsyDelay::MOD_DEPTH_PARAM};
+        const int rightIds[5] = {PsyDelay::HOWL_PARAM, PsyDelay::RING_MOD_PARAM, PsyDelay::GLITCH_PARAM,
+                                 PsyDelay::GATE_THRESH_PARAM, PsyDelay::SRR_PARAM};
+        for (int i = 0; i < 8; ++i)
             addParam(createParamCentered<RoundSmallBlackKnob>(Vec(PD_LCOL[i % 2], pdKnobY(i / 2)), module, leftIds[i]));
+        for (int i = 0; i < 5; ++i)
             addParam(createParamCentered<RoundSmallBlackKnob>(Vec(PD_RCOL[i % 2], pdKnobY(i / 2)), module, rightIds[i]));
-            //agmm::addKnobArcs(this, 6.f);
-        }
         agmm::addKnobArcs(this, 6.f);
 
         // ---- switches with LEDs ----
@@ -936,10 +1065,11 @@ struct PsyDelayWidget : ModuleWidget
         const float jy = pdJackY();
         addInput(createInputCentered<DarkPJ301MPort>(Vec(PD_LCOL[0], jy), module, PsyDelay::LEFT_INPUT));
         addInput(createInputCentered<DarkPJ301MPort>(Vec(PD_LCOL[1], jy), module, PsyDelay::RIGHT_INPUT));
-        const int cvIds[6] = {PsyDelay::TIME_CV_INPUT, PsyDelay::HOWL_CV_INPUT, PsyDelay::RING_CV_INPUT,
-                              PsyDelay::GLITCH_CV_INPUT, PsyDelay::GATE_CV_INPUT, PsyDelay::FREEZE_CV_INPUT};
-        for (int i = 0; i < 6; ++i)
-            addInput(createInputCentered<DarkPJ301MPort>(Vec(pdCenterX(i), jy), module, cvIds[i]));
+        const int cvIds[7] = {PsyDelay::CLOCK_INPUT, PsyDelay::TIME_CV_INPUT, PsyDelay::HOWL_CV_INPUT,
+                              PsyDelay::RING_CV_INPUT, PsyDelay::GLITCH_CV_INPUT, PsyDelay::GATE_CV_INPUT,
+                              PsyDelay::FREEZE_CV_INPUT};
+        for (int i = 0; i < 7; ++i)
+            addInput(createInputCentered<DarkPJ301MPort>(Vec(pdCvX(i), jy), module, cvIds[i]));
         addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PD_RCOL[0], jy), module, PsyDelay::OUT_L_OUTPUT));
         addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PD_RCOL[1], jy), module, PsyDelay::OUT_R_OUTPUT));
         agmm::addKnobArcs(this, 6.f);

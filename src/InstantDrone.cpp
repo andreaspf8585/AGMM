@@ -4,7 +4,7 @@
 #include "agmm_ui.hpp"
 #include <cmath>
 #include <cstdio>
-#include <cstring>
+#include "agmm_autoknobs.hpp"
 #include <algorithm>
 #include <vector>
 
@@ -687,6 +687,7 @@ namespace
         };
 
         InstantDrone *module = nullptr;
+        agmm::AutoKnobs *driver = nullptr; // supplies the CV-modulated values
         std::vector<Arc> arcs;
 
         DRKnobArcs(InstantDrone *m) : module(m) { box.size = Vec(DR_PANEL_W, DR_PANEL_H); }
@@ -709,7 +710,9 @@ namespace
 
                 if (!module)
                     continue;
-                float v = module->paramQuantities[k.param]->getScaledValue();
+                engine::ParamQuantity *pq = module->paramQuantities[k.param];
+                float value = driver ? driver->shownValue(k.param) : pq->getValue();
+                float v = math::rescale(value, pq->getMinValue(), pq->getMaxValue(), 0.f, 1.f);
                 float from = k.bipolar ? 0.5f : 0.f;
                 float lo = std::min(from, v), hi = std::max(from, v);
                 if (hi - lo < 0.004f)
@@ -804,6 +807,19 @@ struct InstantDroneWidget : ModuleWidget
             addParam(createParamCentered<CKSS>(Vec(DR_COLX[5] - 5.f, ky), module, InstantDrone::ENV1_SWITCH + i));
             addInput(createInputCentered<DarkPJ301MPort>(Vec(DR_COLX[5], jy), module, InstantDrone::ENV1_INPUT + i));
         }
+
+        // Knobs follow their CV (must come after all knobs are added)
+        // link(param, input, attenuverter, volts, amount added by those volts)
+        agmm::AutoKnobs &knobs = agmm::autoKnobs(this);
+        for (int i = 0; i < 3; ++i)
+        {
+            knobs.link(InstantDrone::FREQ1_PARAM + i, InstantDrone::VOCT1_INPUT + i, -1, 1.f, 1.f) // 1 V = 1 oct
+                .link(InstantDrone::DRIFT1_PARAM + i, InstantDrone::DRIFT1_CV + i, -1, 5.f, 1.f)   // 5 V = 100 %
+                .link(InstantDrone::MIX1_PARAM + i, InstantDrone::MIX1_CV + i, -1, 5.f, 1.f)
+                .link(InstantDrone::FILT1_PARAM + i, InstantDrone::FILT1_CV + i, -1, 5.f, 1.f)
+                .link(InstantDrone::SEND1_PARAM + i, InstantDrone::SEND1_CV + i, -1, 5.f, 1.f);
+        }
+        arcs->driver = &knobs;
     }
 
     void appendContextMenu(Menu *menu) override

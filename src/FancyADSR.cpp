@@ -4,9 +4,10 @@
 #include "agmm_ui.hpp"
 #include <cmath>
 #include <cstdio>
-#include <cstring>
+#include "agmm_modknob.hpp"
 #include <algorithm>
 #include "Knob_arcs.hpp"
+#include "agmm_autoknobs.hpp"
 
 // ============================================================
 // FancyADSR
@@ -53,7 +54,9 @@
 //   the envelope repeats for as long as the gate is held high.
 //
 // Each stage has its own CV input (5 V adds one second, or 100% for sustain),
-// and the scope's time axis is user-selectable via the TIME knob.
+// and the scope's time axis is user-selectable via the TIME knob. With a CV
+// patched, the stage knob turns to show the modulated value of the displayed
+// channel (see agmm_modknob.hpp).
 //
 // File structure:
 //   1. Layout constants (20 HP = 300x380 px).
@@ -104,10 +107,12 @@ static float faColX(int i) { return 37.5f + 75.f * i; }
 // Horizontal centre of column i (0..4) for the five-column row B.
 static float faColX5(int i) { return 30.f + 60.f * i; }
 
+
+
 // ------------------------------------------------------------
 // Fancy ADSR Module
 // ------------------------------------------------------------
-struct FancyADSR : Module
+struct FancyADSR : agmm::ModModule // was: Module
 {
     enum ParamIds
     {
@@ -217,6 +222,15 @@ struct FancyADSR : Module
     float getSustain(int c) { return rack::math::clamp(params[SUSTAIN_PARAM].getValue() + inputs[SUSTAIN_CV_INPUT].getPolyVoltage(c) / 5.0f, 0.0f, 1.0f); }
     // Release time from the knob plus its CV, clamped to 1 ms .. 10 s.
     float getRelease(int c) { return rack::math::clamp(params[RELEASE_PARAM].getValue() + inputs[RELEASE_CV_INPUT].getPolyVoltage(c) / 5.0f, 0.001f, 10.0f); }
+    // Turns a knob to `value` while its CV input is patched; otherwise the
+    // knob shows its own setting.
+    void showCV(int paramId, int inputId, float value)
+    {
+        if (inputs[inputId].isConnected())
+            setMod(paramId, value);
+        else
+            clearMod(paramId);
+    }
     // True when the LOOP switch is on.
     bool getLoop() { return params[LOOP_TOGGLE_PARAM].getValue() > 0.5f; }
     // True when the MODE switch is set to AD.
@@ -528,6 +542,12 @@ struct FancyADSR : Module
                 dispStage = (int)v.stage;
                 if (eorFired)
                     eorFlash = 1.f;
+
+                // knobs follow the CV of the shown channel
+                showCV(ATTACK_PARAM, ATTACK_CV_INPUT, attackTime);
+                showCV(DECAY_PARAM, DECAY_CV_INPUT, decayTime);
+                showCV(SUSTAIN_PARAM, SUSTAIN_CV_INPUT, sustainLev);
+                showCV(RELEASE_PARAM, RELEASE_CV_INPUT, releaseTime);
             }
         }
 
@@ -995,6 +1015,7 @@ struct FancyADSRWidget : ModuleWidget
     // (gate jack + TEST button, retrigger jack, two outputs).
     FancyADSRWidget(FancyADSR *module)
     {
+        agmm::autoKnobs(this);
         setModule(module);
         box.size = Vec(FA_PANEL_W, FA_PANEL_H);
 
@@ -1015,7 +1036,7 @@ struct FancyADSRWidget : ModuleWidget
         for (int i = 0; i < 4; ++i)
         {
             float cx = faColX(i);
-            addParam(createParamCentered<RoundSmallBlackKnob>(Vec(cx, FA_ROWA_TOP + 30.f), module, knobIds[i]));
+            addParam(createParamCentered<agmm::ModKnob<RoundSmallBlackKnob>>(Vec(cx, FA_ROWA_TOP + 30.f), module, knobIds[i]));
             addInput(createInputCentered<DarkPJ301MPort>(Vec(cx - 8.f, FA_ROWA_TOP + 58.f), module, cvIds[i]));
         }
         agmm::addKnobArcs(this, 2.f);
