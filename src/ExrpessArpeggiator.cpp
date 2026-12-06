@@ -1591,6 +1591,7 @@ struct ExpressArpeggiatorWidget : ModuleWidget
     void appendContextMenu(ui::Menu *menu) override
     {
         agmm::addGitLink(menu); // adds "Visit my git repo!"
+        agmm::addYouTubeLink(menu); // adds "Visit my youtube channel!"
         ExpressArpeggiator *module = dynamic_cast<ExpressArpeggiator *>(this->module);
         if (!module)
             return;

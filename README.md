@@ -8,19 +8,19 @@ Youtube channel: https://www.youtube.com/@andreas.gkogkos
 [Currently the plugin is not publised in VCV library. You have to install it manually. Here's how:](docs/InstallPlugin.md)
 
 ## Introduction
-The AGMM plugin is a comprehensive suite of 62 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
+The AGMM plugin is a comprehensive suite of 63 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
 
 At its core, the collection embraces the philosophy of self-composing machines—instruments that can schedule their own chords, layers, and textures. The flagship AMB module exemplifies this approach: an 8-voice detuned pad with tape-loop bells, Euclidean heartbeat layers, and probabilistic processing that runs through granular clouds and cathedral reverbs. Its compact sibling AMB_MINI offers the same automatic chord progression engine in a smaller footprint, allowing both to coexist in a single patch.
 
-Beyond the generative instruments, the collection offers an exhaustive array of reverbs—from the minimal feedback-delay warmth of Reverb to the fully parametric 8-line FDN cathedrals of InfinityRev and Whirlpool. The HeatRev module pushes further still, combining delay, FDN reverb, and a 2D Laplacian heat-grid diffusion network into a hybrid texture generator with live thermal visualization.
+Beyond the generative instruments, the collection offers an exhaustive array of reverbs—from the minimal feedback-delay warmth of Reverb to the fully parametric 8-line FDN cathedrals of InfinityRev and Whirlpool. The HeatRev module pushes further still, combining delay, FDN reverb, and a 2D Laplacian heat-grid diffusion network into a hybrid texture generator with live thermal visualization. SickDelay, meanwhile, is a full Dattorro figure-eight plate reverb with the complete Plateau control set, plus CV over every major parameter.
 
-The collection's chaos and modulation sources are equally ambitious: physics-driven generators based on pendula, strange attractors, N-body gravity simulations, and even a Galton board with real ball physics. These aren't abstract LFOs but simulated physical systems integrated at audio rate with RK4 methods, producing genuinely unpredictable yet controllable modulation.
+The collection's chaos and modulation sources are equally ambitious: physics-driven generators based on pendula, strange attractors, N-body gravity simulations, and even a Galton board with real ball physics. These aren't abstract LFOs but simulated physical systems integrated at audio rate with RK4 methods, producing genuinely unpredictable yet controllable modulation. For more traditional modulation, ExpressLFO provides a 20-output multi-LFO with four waveforms, five ratios, clock sync, and a chaos control.
 
 Probability and randomness are woven throughout—from the simple dice rolls of Dice to the 16-voice pattern-recording capabilities of DiceOnSteroids, from the per-channel dice of LuckyGate to Euclidean step grids and generative arpeggiators like ArpLib with its 20-group chord library.
 
 The rhythmic side is covered by DNB, an 80 HP jungle / drum & bass percussion generator with fifteen fully synthesized drum lanes, a deterministic bar engine driven by style, density, chaos, swing, humanization and drift, and a master section of filter, bit crush, parallel compression and dub delay—its three break voices are drum-synth interpretations rather than samples.
 
-The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, and trust system) and Lifeform add a dimension of audio-reactive generative eye candy. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain.
+The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, trust system, and life cycle) and Lifeform add a dimension of audio-reactive generative eye candy. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain.
 
 Whether you're building a self-playing ambient patch, exploring chaotic modulation, or simply seeking characterful reverbs and delays, this collection provides the building blocks—and the inspiration—for music that discovers itself.
 
@@ -31,7 +31,7 @@ Whether you're building a self-playing ambient patch, exploring chaotic modulati
 
 # AGMM Module Catalogue
 
-The plugin is a collection of **62 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
+The plugin is a collection of **63 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
 
 ---
 
@@ -61,6 +61,7 @@ The plugin is a collection of **62 modules** grouped into functional families. M
 | **PsyReverb** | Freeverb-style stereo reverb: eight parallel damped comb filters feeding four series Schroeder all-passes, with the wet signal mono-shared between L and R for a wide, stable image. Wet / Dry / Room / Damping each have CV and bipolar attenuverters. Display shows decay envelope, damping response and I/O meters. |
 | **PsyReverb2** | "Galactic"-style reverb (Airwindows-inspired) extended with damping, predelay, mod, width, freeze, shelving EQ, low cut and ducking. CV + attenuverter per knob, pre/post-reverb EQ, click-free bypass, tank-clear button/trigger. Display switches between WAVE, BARS and SPECTRUM views. |
 | **Reverb** | Minimal mono feedback-delay reverb with a damped feedback loop, soft-clipped write, optional input drive saturation, dry/wet mix and output gain. Warm, feedback-based ambience. Scope and single mono level meter. |
+| **SickDelay** | 20 HP stereo plate reverb built on Jon Dattorro's 1997 "figure-eight" algorithm (Plateau-style). Full control set: DRY, WET, PRE-DLY, SIZE, DECAY, DIFFUSE, IN LOW/HIGH damp, RV LOW/HIGH damp, MOD SPD/DEPTH/SHAPE, TUNED mode, DIFF IN, FREEZE (switch or gate), CLEAR (button or gate, 4 ms fade). Seven CV inputs (pre-delay, size, diffusion, decay, mod speed, mod depth, wet). Display: ~3.5 s scrolling input/reverb history, L/R meters, PRE/SIZE/RT60/WET readouts and state chips. |
 | **Whirlpool** | Polyphonic reverb built on an 8-line FDN per voice, with orthonormal Hadamard feedback, 4-stage input all-pass diffusion, early reflections, RT60-based per-line gains, one-pole damping and per-line modulation. Five CV-able controls (Replace, Brightness, Detune, Bigness, Mix), stereo in/out, and WAVE/BARS/SPECTRUM display. |
 
 ---
@@ -71,7 +72,6 @@ The plugin is a collection of **62 modules** grouped into functional families. M
 | Module | Description |
 |--------|-------------|
 | **PsyDelay** | Psychedelic stereo delay (up to 2 s) with feedback, reverse, ping-pong and phase-flip routing, an input gate, and wet character FX: chaos-LFO time modulation, cross-mod, glitch, ring mod, sample-rate reduction, bit-crush, howl and freeze. Display shows the full delay line as a mirrored timeline with tap markers and state chips. |
-| **SickDelay** | Stereo delay with independent / linked L/R times (or clock-synced note divisions), feedback, mix, tone, drive, modulation, ping-pong, bit-crusher and freeze. Display shows the delay-line contents as a timeline with L/R read taps and all state readouts. |
 
 ---
 
@@ -111,11 +111,12 @@ The plugin is a collection of **62 modules** grouped into functional families. M
 ---
 
 ## 7. Chaos & Modulation Sources
-*Physics-driven modulation: pendula, attractors, N-body systems, gravity wells.*
+*Physics-driven modulation: pendula, attractors, N-body systems, gravity wells, plus a multi-output LFO.*
 
 | Module | Description |
 |--------|-------------|
 | **BouncingBalls** | Chaos generator with up to 16 balls bouncing inside a 20 V × 20 V arena. Polyphonic outputs for X/Y position, per-ball random V/Oct, zero-crossing gates, ball-ball collision gates, and wall-hit gates. |
+| **ExpressLFO** | 24 HP, 20-output multi LFO. One master frequency (0.001–1024 Hz) drives four waveforms (sine, triangle, saw, pulse) at five ratios (/4, /2, x1, x2, x4), all phase-locked to a single master phase. 1 V/oct FM with attenuverter, clock sync (one cycle per clock, auto phase re-align), reset, pulse width, and a chaos control (shared frequency wobble + per-output noise). Polarity latch (±5 V / 0–10 V). Display: frequency, CLK/INT and BIP/UNI chips, live four-wave preview, PW/CH readout. |
 | **Galton** | Interactive Galton board with real ball physics: balls fall under gravity, bounce off a triangular peg lattice and collect in bins, forming a bell curve. Outputs slot gates, slot/row CV, landing/peg-hit triggers, and polyphonic V/Oct + gates. |
 | **PsyLFO** | Chaotic modulation source built from a real double-pendulum physics simulation integrated with RK4 at audio rate. Per pendulum: X/Y position outputs, V/Oct that latches a random value on each zero-crossing, and a gate output. Global Speed, Gravity, Damping, Kick and Reset. Live animated display. |
 | **RandomWalk** | Polyphonic random-walk generator: up to 16 walkers wander in a ±10 V arena with Gaussian steps, configurable step size, speed and AR(1) smoothness (momentum). Per walker: X/Y position, axis-crossing gates, and random V/Oct latched on each crossing. Arena display with fading trails and a 16-bar position strip. |
@@ -235,7 +236,7 @@ The plugin is a collection of **62 modules** grouped into functional families. M
 
 | Module | Description |
 |--------|-------------|
-| **Evolved** | 36 HP "evolved" ferrofluid lifeform visualiser — the big brother of Lifeform. The glossy black 3D creature (lobed blob, Rosensweig spikes, orbiting droplets, perspective, depth sorting, normal-based gloss) lives in a wide rectangular glass tank and has a small brain of its own. It reacts to sound (three bands, onset detector, silence detector) but does not need it: it has **energy**, gets hungry, hunts food pellets, wanders, naps on the tank floor and remembers where it ate. It learns the **tempo** (onset intervals → beat period/phase) and anticipates the next beat even when a hit is missing. It senses the **mouse** — leaning spikes toward it, reaching out with droplets, swimming after it — and keeps a **trust** value: gentle motion earns trust, fast aggressive motion makes it wary and it darts away. Moods: RESTING, WANDERING, HUNTING, CURIOUS, DANCING, STARTLED. Controls: FIELD, MOTION, VISC, SPIKES, SENS, GLOSS, INTEL, CURIO, FOOD, SIZE (all with CV). Buttons: PAUSE, RESET, REACT (audio reactive), MOUSE (mouse sense). Outputs: ENV, FIELD, X, Y (±5 V), ENERGY (0–10 V), EAT (trigger). Purple bioluminescence in the dark, cyan-glowing food pellets. The brain runs in the module so outputs keep working even when the display is not visible. |
+| **Evolved** | 36 HP "evolved" ferrofluid lifeform visualiser — the big brother of Lifeform. The glossy black 3D creature (lobed blob, Rosensweig spikes, orbiting droplets, perspective, depth sorting, normal-based gloss) lives in a wide rectangular glass tank and has a small brain of its own. It reacts to sound (three bands, onset detector, silence detector) but does not need it: it has **energy**, gets hungry, hunts food pellets, wanders, naps on the tank floor and remembers where it ate. It learns the **tempo** (onset intervals → beat period/phase) and anticipates the next beat even when a hit is missing. It senses the **mouse** — leaning spikes toward it, reaching out with droplets, swimming after it — and keeps a **trust** value: gentle motion earns trust, fast aggressive motion makes it wary and it darts away. Life cycle: after eating a lot a lifeform **buds** a baby with an elastic neck that snaps; the oldest of up to three living lifeforms can die of old age (the last survivor never dies) or be displaced by a new birth, in a huge glowing burst. Moods: RESTING, WANDERING, HUNTING, CURIOUS, DANCING, STARTLED. Controls: FIELD, MOTION, VISC, SPIKES, SENS, GLOSS, INTEL, CURIO, FOOD, SIZE (all with CV). Buttons: PAUSE, RESET, REACT (audio reactive), MOUSE (mouse sense), GLOW (purple bioluminescence on/off). Outputs: ENV, FIELD, X, Y (±5 V), ENERGY (0–10 V), EAT (trigger). The brain runs in the module so outputs keep working even when the display is not visible. Right-click menu: background colour (16-swatch palette) and "Give birth now". |
 | **Lifeform** | Audio-reactive 3D ferrofluid visualiser. A glossy black lobed blob with ~140 Rosensweig spikes and orbiting droplets tumbles inside a glass dish. Low/mid/high bands, onset detection and silence detection drive shape, spikes and droplet orbits. |
 | **Plot** | 24 HP polyphonic oscilloscope / signal visualizer. Two polyphonic inputs (A and B) and two polyphonic thru outputs. Free / Auto / Normal trigger with Schmitt hysteresis and sub-sample interpolation, external trigger input, 10 × 8 voltage/time grid, min/max envelope traces, display hold, and per-window statistics (Vpp, Max, Min, RMS, Avg, frequency) for the focus channel of each input. |
 
@@ -246,12 +247,12 @@ The plugin is a collection of **62 modules** grouped into functional families. M
 | Category | Count | Modules |
 |----------|-------|---------|
 | Generative Ambient | 4 | AMB, AMB_MINI, InstantDrone, LSDrone |
-| Reverbs | 10 | Ambience, BlackHoleReverb, DarkHall, DarkHallGranular, HeatRev, InfinityRev, PsyReverb, PsyReverb2, Reverb, Whirlpool |
-| Delays & Echoes | 2 | PsyDelay, SickDelay |
+| Reverbs | 11 | Ambience, BlackHoleReverb, DarkHall, DarkHallGranular, HeatRev, InfinityRev, PsyReverb, PsyReverb2, Reverb, SickDelay, Whirlpool |
+| Delays & Echoes | 1 | PsyDelay |
 | Multi-Effects & Processors | 3 | Crypto, Pharmakon, Vortex |
 | Filters & Waveshapers | 3 | Bastion, MagicBox, Phasmal |
 | Oscillators & Voices | 5 | Ladder, Oscillator, Stagger, Stagger2, TritoneParadox |
-| Chaos & Modulation | 7 | BouncingBalls, Galton, PsyLFO, RandomWalk, Spikes, SpringPendulum, XBodyProblem |
+| Chaos & Modulation | 8 | BouncingBalls, ExpressLFO, Galton, PsyLFO, RandomWalk, Spikes, SpringPendulum, XBodyProblem |
 | Random & Probability | 3 | Dice, DiceOnSteroids, LuckyGate |
 | Sequencers & Patterns | 5 | Arplib, CellAutoGate, ExpressArpeggiator, PsySeq, Stasis |
 | Drums & Percussion | 1 | DNB |
@@ -263,7 +264,7 @@ The plugin is a collection of **62 modules** grouped into functional families. M
 | Switches & Routing | 2 | SwitchLines1to8, SwitchLines8to1 |
 | Noise & Weather | 1 | RainStorm |
 | Visualisers | 3 | Evolved, Lifeform, Plot |
-| **Total** | **62** | |
+| **Total** | **63** | |
 ## Module Documentation
 
 [Explore the AGMM modules documentation (alphabeticaly)](docs/README.md)

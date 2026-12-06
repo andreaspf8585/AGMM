@@ -28,9 +28,10 @@
 // generates a new random voltage on every visited step.
 //
 // In addition, when a forward or reverse cycle completes, the module
-// periodically attempts to mutate all active-step voltages, controlled by a
-// "mutation probability" knob and a "wait cycles" knob that snaps to
-// 0/4/8/16 cycles (0 = every cycle).
+// periodically attempts to mutate the active-step voltages. A "wait cycles"
+// knob snaps to 1/2/4/8/16/32/64 cycles (1 = every cycle). When an attempt
+// happens, EACH active step independently has a chance equal to the
+// "mutation probability" knob of receiving a new random voltage.
 //
 // Voltage knobs accept typed input in their right-click field: plain volts
 // ("2.5", "2.5v") or a note name with octave ("a#4v", "c3", "eb5"). Note
@@ -50,7 +51,7 @@
 //
 // File structure:
 //   1. Layout constants (38 HP = 570x380 px).
-//   2. WaitCyclesParamQuantity (snaps the mutation wait knob to 0/4/8/16).
+//   2. WaitCyclesParamQuantity (7-position knob showing 1/2/4/8/16/32/64).
 //   3. VoltageParamQuantity (volt/note entry for the step voltage knobs).
 //   4. PsySeq module: state, mapping, randomization helpers, JSON
 //      persistence, and process().
@@ -93,29 +94,58 @@ static const float PS_RCELL_W = 46.f, PS_RCELL_H = 52.f;
 static const float PS_OUT_HDR_Y = 40.f, PS_IN_HDR_Y = 190.f;
 
 // ------------------------------------------------------------
-// Custom ParamQuantity for wait cycles that snaps to 0, 4, 8, 16
+// Wait cycles: the parameter is a snapped index 0..6 which maps to
+// 1, 2, 4, 8, 16, 32, 64 cycles (2^index).
 // ------------------------------------------------------------
-// ParamQuantity that snaps the mutation-wait parameter to one of the
-// allowed values {0, 4, 8, 16}, picking the nearest allowed value.
+static const int PS_WAIT_MAX_INDEX = 6;
+
+// Converts the raw wait parameter value (index 0..6) to a cycle count
+// (1, 2, 4, 8, 16, 32 or 64).
+static int psWaitCycles(float paramValue)
+{
+    int idx = (int)std::round(paramValue);
+    idx = std::min(std::max(idx, 0), PS_WAIT_MAX_INDEX);
+    return 1 << idx;
+}
+
+// ParamQuantity for the mutation-wait knob. The stored value is an index
+// 0..6, but the user sees (and can type) the actual cycle count
+// 1/2/4/8/16/32/64.
 struct WaitCyclesParamQuantity : rack::engine::ParamQuantity
 {
-    // Snaps the requested value to the nearest of {0, 4, 8, 16} before
-    // storing it.
+    // Rounds to a whole index so the knob only rests on the 7 allowed
+    // positions.
     void setValue(float value) override
     {
-        static const float allowed[4] = {0.f, 4.f, 8.f, 16.f};
-        float nearest = allowed[0];
-        float minDist = std::abs(value - nearest);
-        for (int i = 1; i < 4; ++i)
+        value = math::clamp(std::round(value), 0.f, (float)PS_WAIT_MAX_INDEX);
+        ParamQuantity::setValue(value);
+    }
+
+    // Shows the cycle count instead of the raw index.
+    std::string getDisplayValueString() override
+    {
+        return string::f("%d", psWaitCycles(getValue()));
+    }
+
+    // Accepts a typed cycle count and snaps to the nearest allowed value.
+    void setDisplayValueString(std::string s) override
+    {
+        char *end = nullptr;
+        float n = std::strtof(s.c_str(), &end);
+        if (end == s.c_str())
+            return; // not a number: ignore
+        int bestIdx = 0;
+        float bestDist = std::abs(n - 1.f);
+        for (int i = 1; i <= PS_WAIT_MAX_INDEX; ++i)
         {
-            float dist = std::abs(value - allowed[i]);
-            if (dist < minDist)
+            float d = std::abs(n - (float)(1 << i));
+            if (d < bestDist)
             {
-                minDist = dist;
-                nearest = allowed[i];
+                bestDist = d;
+                bestIdx = i;
             }
         }
-        ParamQuantity::setValue(nearest);
+        setValue((float)bestIdx);
     }
 };
 
@@ -216,10 +246,11 @@ struct PsySeq : Module
 
         configButton(RANDOMIZE_BUTTON, "Randomize all step voltages");
 
-        configParam(MUTATION_PARAM, 0.f, 1.f, 0.f, "Mutation probability", "%", 0.f, 100.f);
+        configParam(MUTATION_PARAM, 0.f, 1.f, 0.f, "Mutation probability (per step)", "%", 0.f, 100.f);
 
+        // Index 0..6 -> 1, 2, 4, 8, 16, 32, 64 cycles (shown by WaitCyclesParamQuantity)
         auto waitQuantity = configParam<WaitCyclesParamQuantity>(
-            MUTATION_WAIT_PARAM, 0.f, 16.f, 0.f, "Wait cycles before mutation attempt");
+            MUTATION_WAIT_PARAM, 0.f, (float)PS_WAIT_MAX_INDEX, 0.f, "Wait cycles before mutation attempt");
         waitQuantity->snapEnabled = true;
 
         for (int i = 0; i < 64; i++)
@@ -348,9 +379,9 @@ struct PsySeq : Module
     // and reacts to STEPS/START changes, handles RESET, advances the
     // position on each clock according to direction, applies the per-cell
     // visit probability, fires the STEP trigger on visited steps, counts
-    // completed cycles and periodically mutates the step voltages, then
-    // updates the CV/inverted CV/cycle gate/step trigger outputs and the
-    // grid LEDs.
+    // completed cycles and periodically mutates the step voltages (each
+    // active step independently), then updates the CV/inverted CV/cycle
+    // gate/step trigger outputs and the grid LEDs.
     void process(const ProcessArgs &args) override
     {
         // Button randomize
@@ -443,19 +474,25 @@ struct PsySeq : Module
             {
                 cycleCounter++;
 
-                float waitCycles = params[MUTATION_WAIT_PARAM].getValue(); // 0, 4, 8, 16
+                int waitCycles = psWaitCycles(params[MUTATION_WAIT_PARAM].getValue()); // 1,2,4,8,16,32,64
                 float mutationProb = params[MUTATION_PARAM].getValue();
 
-                bool shouldAttempt = (waitCycles == 0.0f) || (cycleCounter >= (int)waitCycles);
-
-                if (shouldAttempt)
+                if (cycleCounter >= waitCycles)
                 {
-                    if (random::uniform() < mutationProb)
+                    // Every active step rolls its own dice: each one has a
+                    // `mutationProb` chance of getting a new random voltage.
+                    bool anyMutated = false;
+                    for (int i = 0; i < steps; i++)
                     {
-                        for (int i = 0; i < steps; i++)
+                        if (random::uniform() < mutationProb)
+                        {
                             params[KNOB_OFFSET + mapIndex(i)].setValue(random::uniform());
-                        mutFlash = 1.f;
+                            anyMutated = true;
+                        }
                     }
+                    if (anyMutated)
+                        mutFlash = 1.f;
+
                     cycleCounter = 0;
                 }
 
@@ -955,7 +992,7 @@ namespace
                 steps = (int)module->params[PsySeq::STEPS_PARAM].getValue();
                 pos = module->position;
                 dir = (int)std::round(module->params[PsySeq::DIRECTION_PARAM].getValue());
-                wait = (int)std::round(module->params[PsySeq::MUTATION_WAIT_PARAM].getValue());
+                wait = psWaitCycles(module->params[PsySeq::MUTATION_WAIT_PARAM].getValue());
                 cyc = module->cycleCounter;
                 volt = module->heldVoltage;
                 vmin = module->voltMin;
@@ -1136,8 +1173,6 @@ struct PsySeqWidget : ModuleWidget
         menu->addChild(createMenuItem("Randomize all probabilities", "", [=]()
                                       { module->randomizeAllProbabilities(); }));
     }
-
-    
 };
 
 Model *modelPsySeq = createModel<PsySeq, PsySeqWidget>("PsySeq");

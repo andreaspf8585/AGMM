@@ -70,3 +70,4 @@ extern Model* modelCrypto;
 extern Model* modelLuckyGate;
 extern Model* modelClockwork;
 extern Model* modelDNB;
+extern Model* modelExpressLFO;

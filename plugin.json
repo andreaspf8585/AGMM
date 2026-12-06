@@ -1,7 +1,7 @@
 {
   "slug": "AGMM",
   "name": "AGMM",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "license": "proprietary",
   "brand": "AGMM",
   "author": "Andreas Gkogkos",
@@ -541,6 +541,14 @@
         "Rythm",
         "Generator",
         "Sequencer"
+      ]
+    },
+    {
+      "slug": "ExpressLFO",
+      "name": "ExpressLFO",
+      "description": "LFO",
+      "tags": [
+        "LFO"
       ]
     }
   ]

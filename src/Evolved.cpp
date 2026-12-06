@@ -6,40 +6,52 @@
 // ============================================================================
 // OVERVIEW
 // ============================================================================
-// Evolved is the big brother of Lifeform. The glossy black 3D ferrofluid
-// creature (lobed blob, Rosensweig spikes, orbiting droplets, perspective,
-// depth sorting, normal-based gloss) now lives in a wide RECTANGULAR glass
-// tank and has a small brain of its own:
+// Evolved is the big brother of Lifeform. Glossy black 3D ferrofluid creatures
+// (lobed blob, Rosensweig spikes, orbiting droplets, perspective, depth
+// sorting, normal-based gloss) live in a wide RECTANGULAR glass tank and each
+// has a small brain of its own:
 //
-//   * It reacts to sound (three bands, onset detector, silence detector) but
-//     it does not need sound to live: it has ENERGY, gets hungry, hunts food
-//     pellets, wanders, naps on the tank floor and remembers where it ate.
-//   * It learns the TEMPO of the music (onset intervals -> beat period/phase)
-//     and anticipates the next beat, even when a hit is missing.
-//   * It senses the MOUSE: when the cursor hovers over the module the
-//     lifeform notices, leans its spikes toward it, reaches out with its
-//     droplets and swims after it. It has a TRUST value: gentle cursor
-//     movement earns trust, fast aggressive movement makes it wary and it
-//     keeps its distance (or gets startled and darts away).
+//   * They react to sound (three bands, onset detector, silence detector,
+//     STEREO balance) but do not need sound to live: each has ENERGY, gets
+//     hungry, hunts food pellets, wanders, naps on the tank floor and
+//     remembers where it ate.
+//   * They learn the TEMPO of the music and anticipate the next beat.
+//   * They sense the MOUSE: the creature nearest the cursor becomes curious,
+//     leans its spikes toward it and follows it - as long as it TRUSTS the
+//     cursor. Fast, aggressive movement makes it wary or startled.
+//
+// LIFE CYCLE (new)
+//   * After eating a lot a lifeform BUDS: a baby separates from its parent
+//     with an elastic neck that snaps, a ring and a spray of droplets.
+//   * At most 3 lifeforms live at once. When a 4th would be born, or when a
+//     lifeform gets old, the OLDEST one swells, flares and dies in a huge
+//     glowing burst. The last survivor never dies of old age.
 //
 // Moods: RESTING, WANDERING, HUNTING, CURIOUS (mouse), DANCING (audio),
 //        STARTLED.
 //
+// Inputs : AUDIO L, AUDIO R (R is normalled to L and vice versa, so a single
+//          cable gives a mono signal), PULSE, and a CV jack per knob.
 // Knobs (all with CV): FIELD, MOTION, VISC, SPIKES, SENS, GLOSS,
 //        INTEL (how autonomous it is), CURIO (mouse attraction),
 //        FOOD (food supply), SIZE (body size).
-// Buttons: PAUSE, RESET, REACT (audio reactive on/off), MOUSE (mouse sense).
-// Outputs: ENV, FIELD, X, Y (creature position, +-5 V), ENERGY (0..10 V),
-//          EAT (trigger when it eats).
+// Buttons: PAUSE, RESET, REACT (audio reactive), MOUSE (mouse sense),
+//          GLOW (purple bioluminescence on/off).
+// Outputs: ENV, FIELD, X, Y, ENERGY (all three POLYPHONIC: one channel per
+//          living lifeform, channel 1 = the oldest; X/Y are +-5 V, ENERGY
+//          0..10 V), EAT (trigger when any lifeform eats).
+// Menu   : right-click -> Background color (16-colour palette),
+//          Give birth now.
 //
 // File structure:
-//   1. Helpers + layout constants (36 HP = 540x380 px).
-//   2. Evolved: audio analysis + the creature's brain (control rate) +
-//      outputs. The brain runs in the module so the outputs work even when
+//   1. Helpers + layout constants + palette (36 HP = 540x380 px).
+//   2. Evolved: audio analysis + the creatures' brains (control rate) +
+//      outputs. The brains run in the module so the outputs work even when
 //      the display is not visible.
 //   3. Anonymous-namespace UI: tiny 3D maths, EvolvedDisplay (3D renderer,
-//      body physics, mouse sensing), EvPanelBackground.
-//   4. EvolvedWidget and model registration.
+//      elastic body physics, bridges, bursts, mouse sensing),
+//      EvPanelBackground.
+//   4. EvolvedWidget (with context menu) and model registration.
 // ============================================================================
 
 #include "plugin.hpp"
@@ -103,12 +115,15 @@ static const float EV_TANK_H = EV_AREA_H - 2.f * EV_TANK_PAD; // 166
 static const float EV_REF_R = 62.f; // creature scale unit (px)
 static const float EV_CAM = 320.f;  // camera distance for perspective
 
-// Region the creature's centre may roam in (px from tank centre)
+// Region a creature's centre may roam in (px from tank centre)
 static const float EV_BX = EV_TANK_W * 0.5f - 40.f;
 static const float EV_BY = EV_TANK_H * 0.5f - 38.f;
 
-static const int EV_FOODS = 5; // max food pellets
-static const int EV_TICK = 64; // brain runs every N samples
+static const int EV_FOODS = 5;      // max food pellets
+static const int EV_TICK = 64;      // brain runs every N samples
+static const int EV_SLOTS = 5;      // body slots: up to 3 living + dying ones
+static const int EV_MAXLIFE = 3;    // max living lifeforms
+static const float EV_DIE_T = 1.0f; // seconds of the dying animation
 
 // Controls band: 10 plates (knob + CV jack stacked)
 static const float EV_SEC1_Y = 229.f;
@@ -116,13 +131,41 @@ static const float EV_CTRL_TOP = 236.f;
 static const float EV_CTRL_H = 70.f;
 static const float EV_CTRL_W = 46.f;
 static const float EV_CTRL_STEP = 50.f;
-// I/O + buttons band: 12 plates
+// I/O + buttons band: 14 plates
+static const int EV_IO_N = 14;
 static const float EV_SEC2_Y = 315.f;
-static const float EV_IO_TOP = 322.f, EV_IO_H = 36.f, EV_IO_W = 38.f;
-static const float EV_IO_STEP = EV_DISP_W / 12.f;
+static const float EV_IO_TOP = 322.f, EV_IO_H = 36.f, EV_IO_W = 33.f;
+static const float EV_IO_STEP = EV_DISP_W / (float)EV_IO_N;
 
 inline float evCtrlX(int i) { return EV_DISP_X + EV_CTRL_STEP * ((float)i + 0.5f); }
 inline float evIoX(int i) { return EV_DISP_X + EV_IO_STEP * ((float)i + 0.5f); }
+
+// =====================================================================
+//  Background palette (16 colours, chosen from the right-click menu)
+// =====================================================================
+struct EvSwatch
+{
+    const char *name;
+    unsigned char r, g, b;
+};
+static const EvSwatch EV_PALETTE[16] = {
+    {"Frost", 234, 238, 244},
+    {"White", 250, 250, 250},
+    {"Sand", 238, 228, 206},
+    {"Peach", 248, 214, 196},
+    {"Rose", 244, 198, 208},
+    {"Lilac", 214, 204, 240},
+    {"Sky", 192, 220, 244},
+    {"Mint", 196, 236, 220},
+    {"Lime", 216, 236, 170},
+    {"Lemon", 246, 236, 170},
+    {"Amber", 240, 184, 96},
+    {"Coral", 236, 120, 104},
+    {"Teal", 60, 150, 160},
+    {"Indigo", 52, 60, 130},
+    {"Slate", 70, 78, 92},
+    {"Midnight", 14, 18, 32},
+};
 
 // =====================================================================
 //  Module
@@ -145,11 +188,12 @@ struct Evolved : Module
         RESET_PARAM,
         AUDIO_PARAM,
         MOUSE_PARAM,
+        GLOW_PARAM, // appended last: keeps old patches compatible
         PARAMS_LEN
     };
     enum InputId
     {
-        AUDIO_INPUT,
+        AUDIO_INPUT, // audio LEFT
         PULSE_INPUT,
         FIELD_CV,
         MOTION_CV,
@@ -161,6 +205,7 @@ struct Evolved : Module
         CURIO_CV,
         FOOD_CV,
         SIZE_CV,
+        AUDIO_R_INPUT, // audio RIGHT (appended last: keeps old patches compatible)
         INPUTS_LEN
     };
     enum OutputId
@@ -178,6 +223,7 @@ struct Evolved : Module
         PAUSE_LIGHT,
         AUDIO_LIGHT,
         MOUSE_LIGHT,
+        GLOW_LIGHT,
         LIGHTS_LEN
     };
     enum Mood
@@ -191,14 +237,45 @@ struct Evolved : Module
         MOOD_COUNT
     };
 
+    // One lifeform's brain state.
+    struct Creature
+    {
+        bool active = false; // slot in use (living or dying)
+        bool dying = false;
+        int gen = 0;        // unique id, tells the UI a new creature took the slot
+        int parent = -1;    // slot of the parent while it is a baby
+        float age = 0.f, lifespan = 140.f, dieT = 0.f;
+        float posX = 0.f, posY = 0.f, velX = 0.f, velY = 0.f; // px from tank centre
+        float energy = 0.7f; // 0 starving .. 1 full
+        float lifeAct = 0.f; // own activity level (independent of sound)
+        float eatFlash = 0.f;
+        float eaten = 0.f; // recent meals; enough of them -> birth
+        Mood mood = MOOD_WANDER;
+        float moodTimer = 0.f, startleTimer = 0.f, startleCool = 0.f;
+        float threatX = 0.f, threatY = 0.f;
+        float tgtX = 0.f, tgtY = 0.f, retarget = 0.f;
+        float phase = 0.f, seed = 0.f;
+        float attrX = 0.f, attrY = 0.f, attrK = 0.f;
+    };
+
+    // Everything the UI thread needs from one slot.
+    struct Pub
+    {
+        std::atomic<float> x{0.f}, y{0.f}, vx{0.f}, vy{0.f}, life{0.f};
+        std::atomic<float> ax{0.f}, ay{0.f}, ak{0.f};
+        std::atomic<float> energy{0.7f}, eat{0.f}, age{0.f}, dying{0.f};
+        std::atomic<int> mood{MOOD_WANDER}, active{0}, gen{0}, parent{-1}, eatSeq{0};
+    };
+
     // ---- audio analysis ----
-    float env = 0.f;
+    float env = 0.f, envL = 0.f, envR = 0.f;
     float pulseFlash = 0.f;
     float field = 0.f;
     float peakHold = 0.f;
     bool prevPulse = false;
     float lp1 = 0.f, lp2 = 0.f;
     float eLow = 0.f, eMid = 0.f, eHigh = 0.f;
+    float panS = 0.f; // smoothed stereo balance -1 (L) .. +1 (R)
 
     // cached filter coefficients (recomputed when the sample rate changes)
     float cachedSr = 0.f;
@@ -209,37 +286,41 @@ struct Evolved : Module
     bool paused = false;
     bool audioReactive = true;
     bool mouseEnabled = true;
+    bool glowEnabled = true;
+    int bgIndex = 0; // tank background colour (palette index)
     bool prevPauseButton = false;
     bool prevAudioButton = false;
     bool prevMouseButton = false;
     bool prevResetButton = false;
+    bool prevGlowButton = false;
     bool pendingKick = false;
+    bool pendingBirth = false;
 
     // ---- knobs (knob + CV), refreshed at brain rate ----
     float kField = 0.55f, kMotion = 0.45f, kVisc = 0.5f, kSpikes = 0.65f, kSens = 0.65f;
     float kGloss = 0.75f, kIntel = 0.7f, kCurio = 0.7f, kFood = 0.4f, kSize = 0.5f;
 
-    // ---- the brain ----
+    // ---- the brains ----
     float t = 0.f;
-    float posX = 0.f, posY = 0.f, velX = 0.f, velY = 0.f; // px from tank centre
-    float energy = 0.7f;                                  // 0 starving .. 1 full
-    float trust = 0.6f;                                   // 0 wary .. 1 trusting (of the mouse)
-    float lifeAct = 0.f;                                  // own activity level (independent of sound)
-    float audioAct = 0.f;                                 // sound-driven activity
+    Creature cr[EV_SLOTS];
+    int genCounter = 0;
+    int ord[EV_SLOTS]; // living creatures, oldest first (used for the poly outputs)
+    int ordN = 1;
+    float trust = 0.6f; // 0 wary .. 1 trusting (of the mouse), shared
+    float audioAct = 0.f;
     float punch = 0.f;
     float onsetRef = 0.f, onsetCool = 0.f;
-    float phase = 0.f; // dance path phase
-    Mood mood = MOOD_WANDER;
-    float moodTimer = 0.f;
-    float startleTimer = 0.f, startleCool = 0.f;
-    float threatX = 0.f, threatY = 0.f;
-    float tgtX = 0.f, tgtY = 0.f, retarget = 0.f;
-    float eatFlash = 0.f;
+    float eatFlashAny = 0.f;
+    float birthCool = 5.f;
+
+    // mouse as seen by the brain this tick
+    bool mOn = false;
+    float mXs = 0.f, mYs = 0.f, mSpd = 0.f, effC = 0.f;
 
     // tempo tracking
     float beatPeriod = 0.5f, beatPhase = 0.f, beatConf = 0.f, beatSince = 1.f, beatFlash = 0.f;
 
-    // memory of where it found food
+    // memory of where it found food (shared by the whole tribe)
     float spotX[3] = {0.f, 0.f, 0.f}, spotY[3] = {0.f, 0.f, 0.f};
     int spotN = 0, spotHead = 0;
 
@@ -252,16 +333,14 @@ struct Evolved : Module
     int tick = 0;
 
     // ---- state published to the UI thread ----
+    Pub pub[EV_SLOTS];
     std::atomic<float> envSmoothed{0.f}, fieldSmoothed{0.f}, pulseSmoothed{0.f};
     std::atomic<float> lowSmoothed{0.f}, midSmoothed{0.f}, highSmoothed{0.f};
-    std::atomic<float> posXA{0.f}, posYA{0.f}, velXA{0.f}, velYA{0.f};
-    std::atomic<float> attrXA{0.f}, attrYA{0.f}, attrKA{0.f};
-    std::atomic<float> energyA{0.7f}, trustA{0.6f}, lifeActA{0.f}, audioActA{0.f};
-    std::atomic<float> eatFlashA{0.f}, beatFlashA{0.f}, beatConfA{0.f};
+    std::atomic<float> trustA{0.6f}, audioActA{0.f};
+    std::atomic<float> beatFlashA{0.f}, beatConfA{0.f};
     std::atomic<float> viscA{0.5f}, spikesA{0.65f}, glossA{0.75f}, sensA{0.65f};
     std::atomic<float> motionA{0.45f}, sizeA{0.5f}, curioA{0.7f}, intelA{0.7f};
-    std::atomic<int> moodA{MOOD_WANDER};
-    std::atomic<int> hitSeq{0}, kickSeq{0}, eatSeq{0}, resetSeq{0};
+    std::atomic<int> hitSeq{0}, kickSeq{0}, resetSeq{0};
     std::atomic<float> hitStr{0.f};
     std::atomic<float> foodXA[EV_FOODS], foodYA[EV_FOODS], foodShowA[EV_FOODS];
 
@@ -289,11 +368,14 @@ struct Evolved : Module
         configButton(RESET_PARAM, "Reset");
         configButton(AUDIO_PARAM, "Audio reactive");
         configButton(MOUSE_PARAM, "Mouse sense");
+        configButton(GLOW_PARAM, "Glow");
         configLight(PAUSE_LIGHT, "Pause active");
         configLight(AUDIO_LIGHT, "Audio active");
         configLight(MOUSE_LIGHT, "Mouse sense active");
+        configLight(GLOW_LIGHT, "Glow active");
 
-        configInput(AUDIO_INPUT, "Audio");
+        configInput(AUDIO_INPUT, "Audio L (mono if R is empty)");
+        configInput(AUDIO_R_INPUT, "Audio R (mono if L is empty)");
         configInput(PULSE_INPUT, "Pulse / clock trigger");
         configInput(FIELD_CV, "Field CV");
         configInput(MOTION_CV, "Motion CV");
@@ -308,13 +390,19 @@ struct Evolved : Module
 
         configOutput(ENV_OUTPUT, "Envelope");
         configOutput(FIELD_OUTPUT, "Field level");
-        configOutput(X_OUTPUT, "Creature X position (+-5 V)");
-        configOutput(Y_OUTPUT, "Creature Y position (+-5 V)");
-        configOutput(ENERGY_OUTPUT, "Creature energy");
+        configOutput(X_OUTPUT, "Creature X position (+-5 V, poly: one per lifeform)");
+        configOutput(Y_OUTPUT, "Creature Y position (+-5 V, poly: one per lifeform)");
+        configOutput(ENERGY_OUTPUT, "Creature energy (poly: one per lifeform)");
         configOutput(EAT_OUTPUT, "Eat trigger");
 
         configBypass(AUDIO_INPUT, ENV_OUTPUT);
 
+        for (int i = 0; i < EV_FOODS; ++i)
+        {
+            foodXA[i].store(0.f);
+            foodYA[i].store(0.f);
+            foodShowA[i].store(0.f);
+        }
         resetBrain();
     }
 
@@ -336,29 +424,24 @@ struct Evolved : Module
         cField = 1.f - std::exp(-1.f / (0.025f * sr));
     }
 
-    // Puts the creature back to a neutral, well-fed state in the tank centre
-    // and clears food and memory. Also tells the UI to reset its spikes.
+    // Puts a single, well-fed lifeform in the tank centre and clears food and
+    // memory. Also tells the UI to forget its bodies.
     void resetBrain()
     {
         t = 0.f;
-        posX = posY = velX = velY = 0.f;
-        energy = 0.7f;
         trust = 0.6f;
-        lifeAct = audioAct = punch = 0.f;
+        audioAct = punch = 0.f;
         onsetRef = onsetCool = 0.f;
-        phase = 0.f;
-        mood = MOOD_WANDER;
-        moodTimer = 0.f;
-        startleTimer = startleCool = 0.f;
-        tgtX = tgtY = 0.f;
-        retarget = 0.f;
-        eatFlash = 0.f;
+        eatFlashAny = 0.f;
+        birthCool = 5.f;
+        panS = 0.f;
         beatPeriod = 0.5f;
         beatPhase = beatConf = beatFlash = 0.f;
         beatSince = 1.f;
         spotN = spotHead = 0;
         foodTimer = 3.f;
         foodCool = 0.f;
+        mOn = false;
         for (int i = 0; i < EV_FOODS; ++i)
         {
             falive[i] = false;
@@ -367,6 +450,15 @@ struct Evolved : Module
             foodYA[i].store(0.f);
             foodShowA[i].store(0.f);
         }
+        for (int i = 0; i < EV_SLOTS; ++i)
+            cr[i] = Creature();
+        Creature &c = cr[0];
+        c.active = true;
+        c.gen = ++genCounter;
+        c.seed = random::uniform();
+        c.lifespan = 120.f + 80.f * random::uniform();
+        ordN = 1;
+        ord[0] = 0;
         publish();
         resetSeq.fetch_add(1);
     }
@@ -375,24 +467,38 @@ struct Evolved : Module
     void onReset(const ResetEvent &e) override
     {
         Module::onReset(e);
-        env = pulseFlash = field = peakHold = 0.f;
+        env = envL = envR = pulseFlash = field = peakHold = 0.f;
         lp1 = lp2 = eLow = eMid = eHigh = 0.f;
         prevPulse = false;
         paused = false;
         audioReactive = true;
         mouseEnabled = true;
+        glowEnabled = true;
+        bgIndex = 0;
         pendingKick = false;
+        pendingBirth = false;
         resetBrain();
     }
 
-    // Saves toggles plus the creature's energy and trust (its "personality").
+    // Index of the first living creature (the "elder" saved in the patch).
+    int primary() const
+    {
+        for (int i = 0; i < EV_SLOTS; ++i)
+            if (cr[i].active && !cr[i].dying)
+                return i;
+        return 0;
+    }
+
+    // Saves toggles, background colour plus the elder's energy and the trust.
     json_t *dataToJson() override
     {
         json_t *r = json_object();
         json_object_set_new(r, "audioReactive", json_boolean(audioReactive));
         json_object_set_new(r, "mouseEnabled", json_boolean(mouseEnabled));
+        json_object_set_new(r, "glowEnabled", json_boolean(glowEnabled));
         json_object_set_new(r, "paused", json_boolean(paused));
-        json_object_set_new(r, "energy", json_real(energy));
+        json_object_set_new(r, "bgIndex", json_integer(bgIndex));
+        json_object_set_new(r, "energy", json_real(cr[primary()].energy));
         json_object_set_new(r, "trust", json_real(trust));
         return r;
     }
@@ -403,10 +509,14 @@ struct Evolved : Module
             audioReactive = json_boolean_value(j);
         if (json_t *j = json_object_get(r, "mouseEnabled"))
             mouseEnabled = json_boolean_value(j);
+        if (json_t *j = json_object_get(r, "glowEnabled"))
+            glowEnabled = json_boolean_value(j);
         if (json_t *j = json_object_get(r, "paused"))
             paused = json_boolean_value(j);
+        if (json_t *j = json_object_get(r, "bgIndex"))
+            bgIndex = clampT((int)json_integer_value(j), 0, 15);
         if (json_t *j = json_object_get(r, "energy"))
-            energy = clampT((float)json_real_value(j), 0.f, 1.f);
+            cr[primary()].energy = clampT((float)json_real_value(j), 0.f, 1.f);
         if (json_t *j = json_object_get(r, "trust"))
             trust = clampT((float)json_real_value(j), 0.f, 1.f);
     }
@@ -433,6 +543,79 @@ struct Evolved : Module
     }
 
     // ------------------------------------------------------------------
+    //  Population helpers
+    // ------------------------------------------------------------------
+    int aliveCount() const
+    {
+        int n = 0;
+        for (int i = 0; i < EV_SLOTS; ++i)
+            if (cr[i].active && !cr[i].dying)
+                ++n;
+        return n;
+    }
+
+    int freeSlot() const
+    {
+        for (int i = 0; i < EV_SLOTS; ++i)
+            if (!cr[i].active)
+                return i;
+        return -1;
+    }
+
+    // Lets lifeform `pi` bud a baby. If three already live, the oldest of the
+    // others dies (huge glowing burst in the UI) to make room.
+    bool tryBirth(int pi)
+    {
+        const int slot = freeSlot();
+        if (slot < 0)
+            return false;
+        if (aliveCount() >= EV_MAXLIFE)
+        {
+            int old = -1;
+            float oa = -1.f;
+            for (int i = 0; i < EV_SLOTS; ++i)
+                if (i != pi && cr[i].active && !cr[i].dying && cr[i].age > oa)
+                {
+                    old = i;
+                    oa = cr[i].age;
+                }
+            if (old < 0)
+                return false;
+            cr[old].dying = true;
+            cr[old].dieT = 0.f;
+        }
+
+        Creature &p = cr[pi];
+        Creature n;
+        n.active = true;
+        n.gen = ++genCounter;
+        n.parent = pi;
+        n.seed = random::uniform();
+        n.lifespan = 100.f + 80.f * random::uniform();
+        n.energy = 0.55f;
+        n.mood = MOOD_WANDER;
+
+        // the baby buds off toward the side with more room
+        const float ang = (p.posX > 0.f ? (float)M_PI : 0.f) + (random::uniform() - 0.5f) * 1.6f;
+        const float dx = std::cos(ang), dy = std::sin(ang);
+        n.posX = p.posX + dx * 6.f;
+        n.posY = p.posY + dy * 6.f;
+        n.velX = p.velX + dx * 170.f;
+        n.velY = p.velY + dy * 170.f;
+
+        // elastic recoil of the parent
+        p.velX -= dx * 70.f;
+        p.velY -= dy * 70.f;
+        p.energy = std::max(0.35f, p.energy - 0.30f);
+        p.eaten = 0.f;
+        p.eatFlash = 1.f;
+
+        cr[slot] = n;
+        birthCool = 14.f;
+        return true;
+    }
+
+    // ------------------------------------------------------------------
     //  Brain helpers
     // ------------------------------------------------------------------
 
@@ -447,20 +630,20 @@ struct Evolved : Module
 
     // Picks a new wandering target: sometimes a remembered feeding spot,
     // otherwise a random point at a decent distance from where it is now.
-    void pickWanderTarget()
+    void pickWanderTarget(Creature &c)
     {
         if (spotN > 0 && random::uniform() < 0.35f * kIntel)
         {
             const int k = (int)(random::uniform() * (float)spotN) % spotN;
-            tgtX = spotX[k];
-            tgtY = spotY[k];
+            c.tgtX = spotX[k];
+            c.tgtY = spotY[k];
             return;
         }
         for (int tries = 0; tries < 6; ++tries)
         {
-            tgtX = (random::uniform() * 2.f - 1.f) * EV_BX;
-            tgtY = (random::uniform() * 2.f - 1.f) * EV_BY * 0.9f;
-            const float dx = tgtX - posX, dy = tgtY - posY;
+            c.tgtX = (random::uniform() * 2.f - 1.f) * EV_BX;
+            c.tgtY = (random::uniform() * 2.f - 1.f) * EV_BY * 0.9f;
+            const float dx = c.tgtX - c.posX, dy = c.tgtY - c.posY;
             if (dx * dx + dy * dy > 70.f * 70.f)
                 break;
         }
@@ -486,26 +669,26 @@ struct Evolved : Module
         fty[slot] = lerpf(-EV_BY * 0.5f, EV_BY, random::uniform());
     }
 
-    // Eats pellet i: energy boost, trigger output, memory of the place.
-    void eatFood(int i)
+    // Creature ci eats pellet i: energy boost, trigger output, memory.
+    void eatFood(int i, int ci)
     {
+        Creature &c = cr[ci];
         falive[i] = false;
-        energy = std::min(1.f, energy + 0.30f);
-        eatFlash = 1.f;
-        eatSeq.fetch_add(1);
+        c.energy = std::min(1.f, c.energy + 0.30f);
+        c.eatFlash = 1.f;
+        c.eaten += 1.f;
+        pub[ci].eatSeq.fetch_add(1);
         eatPulse.trigger(0.015f);
         rememberSpot(fx[i], fy[i]);
         trust = std::min(1.f, trust + 0.03f);
     }
 
-    // Startles the creature away from (fromX, fromY).
-    void startle(float fromX, float fromY, float power)
+    // Startles creature c away from (fromX, fromY).
+    void startle(Creature &c, float fromX, float fromY, float power)
     {
-        startleTimer = 0.65f;
-        startleCool = 2.5f;
-        threatX = fromX;
-        threatY = fromY;
-        float dx = posX - fromX, dy = posY - fromY;
+        c.startleTimer = 0.65f;
+        c.startleCool = 2.5f;
+        float dx = c.posX - fromX, dy = c.posY - fromY;
         float l = std::sqrt(dx * dx + dy * dy);
         if (l < 1.f)
         {
@@ -516,10 +699,10 @@ struct Evolved : Module
         }
         dx /= l;
         dy /= l;
-        threatX = posX - dx * 40.f;
-        threatY = posY - dy * 40.f;
-        velX += dx * 220.f * power * (0.4f + 0.6f * kIntel);
-        velY += dy * 220.f * power * (0.4f + 0.6f * kIntel);
+        c.threatX = c.posX - dx * 40.f;
+        c.threatY = c.posY - dy * 40.f;
+        c.velX += dx * 220.f * power * (0.4f + 0.6f * kIntel);
+        c.velY += dy * 220.f * power * (0.4f + 0.6f * kIntel);
     }
 
     // A drum hit / pulse arrives: punch, hop, tempo tracking, startle, food.
@@ -531,9 +714,19 @@ struct Evolved : Module
             kickSeq.fetch_add(1);
         punch = std::min(punch + str * 0.9f, 1.2f);
 
-        // hop in time with the music
-        velY -= 55.f * str * (0.4f + 0.6f * kIntel);
-        velX += (random::uniform() - 0.5f) * 40.f * str;
+        // everybody hops in time with the music
+        for (int i = 0; i < EV_SLOTS; ++i)
+        {
+            Creature &c = cr[i];
+            if (!c.active || c.dying)
+                continue;
+            c.velY -= 55.f * str * (0.4f + 0.6f * kIntel);
+            c.velX += (random::uniform() - 0.5f) * 40.f * str;
+
+            // a very loud hit wakes a sleeping creature with a fright
+            if (str > 0.75f && c.mood == MOOD_REST && c.startleCool <= 0.f && random::uniform() < 0.6f)
+                startle(c, c.posX + (random::uniform() - 0.5f) * 30.f, c.posY + (random::uniform() - 0.5f) * 30.f, 0.8f);
+        }
 
         // ---- tempo tracking: onset interval -> beat period + phase lock ----
         if (str > 0.25f)
@@ -581,11 +774,7 @@ struct Evolved : Module
             }
         }
 
-        // a very loud hit wakes a sleeping creature with a fright
-        if (str > 0.75f && mood == MOOD_REST && startleCool <= 0.f && random::uniform() < 0.6f)
-            startle(posX + (random::uniform() - 0.5f) * 30.f, posY + (random::uniform() - 0.5f) * 30.f, 0.8f);
-
-        // the music feeds it: strong hits sometimes drop a pellet
+        // the music feeds them: strong hits sometimes drop a pellet
         if (str > 0.6f && kFood > 0.05f && foodCool <= 0.f && random::uniform() < 0.5f * kFood)
         {
             spawnFood();
@@ -594,78 +783,49 @@ struct Evolved : Module
     }
 
     // ------------------------------------------------------------------
-    //  The brain: runs at control rate (every EV_TICK samples)
+    //  One lifeform's brain step
     // ------------------------------------------------------------------
-    void brainStep(float dt)
+    void stepCreature(int idx, float dt, int curiousIdx)
     {
-        t += dt;
+        Creature &c = cr[idx];
+        c.age += dt;
 
-        // ---- sound activity ----
-        const float level = env * (0.4f + kSens) + punch * 0.2f;
-        const float actT = audioReactive ? std::max(smooth01(0.008f, 0.09f, level), pulseFlash) : 0.f;
-        audioAct += (actT - audioAct) * (1.f - std::exp(-(actT > audioAct ? 30.f : 1.0f) * dt));
-
-        // ---- onset detector ----
-        onsetCool -= dt;
-        onsetRef += (env - onsetRef) * (1.f - std::exp(-dt / 0.12f));
-        if (audioReactive && onsetCool <= 0.f && env > 0.03f && (env - onsetRef) > 0.05f + 0.25f * onsetRef)
+        // ---- dying: slows down while the UI plays the swell-and-burst ----
+        if (c.dying)
         {
-            onsetCool = 0.07f;
-            onsetRef = env;
-            registerHit(clampT(peakHold * (0.6f + kSens), 0.f, 1.f), false);
-        }
-        if (pendingKick)
-        {
-            pendingKick = false;
-            registerHit(1.f, true);
+            c.dieT += dt;
+            const float damp = std::exp(-dt * 2.5f);
+            c.velX *= damp;
+            c.velY *= damp;
+            c.posX += c.velX * dt;
+            c.posY += c.velY * dt;
+            if (c.dieT >= EV_DIE_T)
+                c.active = false;
+            return;
         }
 
-        // ---- decays & timers ----
-        punch *= std::exp(-dt * 6.f);
-        eatFlash *= std::exp(-dt * 4.f);
-        beatFlash *= std::exp(-dt * 5.f);
-        startleTimer -= dt;
-        startleCool -= dt;
-        foodCool -= dt;
-        moodTimer += dt;
+        c.eatFlash *= std::exp(-dt * 4.f);
+        c.startleTimer -= dt;
+        c.startleCool -= dt;
+        c.moodTimer += dt;
+        c.eaten = std::max(0.f, c.eaten - 0.008f * dt);
 
-        // ---- tempo clock: predicts the next beat even when a hit is missing ----
-        beatSince += dt;
-        beatConf -= dt * (audioAct > 0.1f ? 0.05f : 0.4f);
-        beatConf = clampT(beatConf, 0.f, 1.f);
-        beatPhase += dt / beatPeriod;
-        if (beatPhase >= 1.f)
+        // ---- old age (the last survivor never dies) ----
+        if (c.age > c.lifespan && aliveCount() > 1)
         {
-            beatPhase -= 1.f;
-            if (audioReactive && beatConf > 0.5f && beatSince > 0.6f * beatPeriod)
-            {
-                beatFlash = std::max(beatFlash, 0.7f * beatConf);
-                velY -= 25.f * beatConf * (0.3f + 0.7f * kIntel); // anticipation hop
-            }
+            c.dying = true;
+            c.dieT = 0.f;
+            return;
         }
 
-        // ---- food pellets ----
-        foodTimer -= dt;
-        if (kFood > 0.02f && foodTimer <= 0.f)
-        {
-            spawnFood();
-            foodTimer = (4.f + 22.f * (1.f - kFood)) * (0.6f + 0.8f * random::uniform());
-        }
+        // ---- nearest food ----
         int nearest = -1;
         float nearestD = 1e9f;
         for (int i = 0; i < EV_FOODS; ++i)
         {
             if (!falive[i])
                 continue;
-            fage[i] += dt;
-            if (fy[i] < fty[i])
-                fy[i] = std::min(fty[i], fy[i] + 28.f * dt);
-            if (fage[i] > 30.f)
-            {
-                falive[i] = false;
-                continue;
-            }
-            const float dx = fx[i] - posX, dy = fy[i] - posY;
+            const float dx = fx[i] - c.posX, dy = fy[i] - c.posY;
             const float d = dx * dx + dy * dy;
             if (d < nearestD)
             {
@@ -675,71 +835,52 @@ struct Evolved : Module
         }
         const bool hasFood = nearest >= 0;
 
-        // ---- sensing the mouse ----
-        const bool mouseOn = mouseEnabled && mouseHover.load() && kCurio > 0.03f;
-        const float mX = mouseX.load(), mY = mouseY.load(), mSpd = mouseSpeed.load();
-        const float mdx = mX - posX, mdy = mY - posY;
+        const bool isCur = (idx == curiousIdx);
+        const float mdx = mXs - c.posX, mdy = mYs - c.posY;
         const float mDist = std::sqrt(mdx * mdx + mdy * mdy);
 
-        // trust: gentle cursor earns it, aggressive cursor near the creature loses it
-        if (mouseOn)
-        {
-            if (mSpd < 220.f)
-                trust += 0.05f * dt;
-            else if (mSpd > 520.f && mDist < 140.f)
-                trust -= 0.30f * dt;
-            if (mSpd > 800.f && mDist < 80.f && trust < 0.55f && startleTimer <= 0.f && startleCool <= 0.f)
-                startle(mX, mY, 1.f);
-        }
-        else
-        {
-            trust += (0.6f - trust) * dt * 0.01f;
-        }
-        trust = clampT(trust, 0.f, 1.f);
-        const float effC = kCurio * (0.25f + 0.75f * trust);
-
         // ---- metabolism: moving costs, sound feeds, resting recovers ----
-        const float speedN = std::min(1.f, std::sqrt(velX * velX + velY * velY) / 120.f);
+        const float speedN = std::min(1.f, std::sqrt(c.velX * c.velX + c.velY * c.velY) / 120.f);
         float dE = -0.012f * (0.4f + speedN) * (0.4f + kIntel);
         dE += audioAct * 0.030f * (0.3f + kSens);
-        if (mood == MOOD_REST)
+        if (c.mood == MOOD_REST)
             dE += 0.030f;
-        energy = clampT(energy + dE * dt, 0.f, 1.f);
-        const float hunger = 1.f - energy;
+        c.energy = clampT(c.energy + dE * dt, 0.f, 1.f);
+        const float hunger = 1.f - c.energy;
 
         // ---- decide mood ----
         Mood want;
-        if (startleTimer > 0.f)
+        if (c.startleTimer > 0.f)
             want = MOOD_STARTLE;
-        else if (mouseOn)
+        else if (isCur)
             want = MOOD_CURIOUS;
-        else if (audioAct > (mood == MOOD_DANCE ? 0.2f : 0.35f))
+        else if (audioAct > (c.mood == MOOD_DANCE ? 0.2f : 0.35f))
             want = MOOD_DANCE;
-        else if (hasFood && hunger > 0.2f)
+        else if (hasFood && hunger > 0.04f)
             want = MOOD_SEEK;
-        else if (energy < 0.12f || (mood == MOOD_REST && energy < 0.55f))
+        else if (c.energy < 0.12f || (c.mood == MOOD_REST && c.energy < 0.55f))
             want = MOOD_REST;
         else
             want = MOOD_WANDER;
 
-        if (want != mood && (moodTimer > 0.8f || want == MOOD_STARTLE || mood == MOOD_STARTLE))
+        if (want != c.mood && (c.moodTimer > 0.8f || want == MOOD_STARTLE || c.mood == MOOD_STARTLE))
         {
-            mood = want;
-            moodTimer = 0.f;
-            retarget = 0.f;
+            c.mood = want;
+            c.moodTimer = 0.f;
+            c.retarget = 0.f;
         }
 
         // ---- choose target & style of movement for the current mood ----
         const float selfScale = 0.35f + 0.65f * kIntel;
-        float tx = posX, ty = posY, w = 0.f;
+        float tx = c.posX, ty = c.posY, w = 0.f;
         float maxSp = 30.f, arrive = 2.f;
-        float attrX = posX, attrY = posY, attrK = 0.f;
+        float attrX = c.posX, attrY = c.posY, attrK = 0.f;
         float moodAct = 0.f;
 
-        switch (mood)
+        switch (c.mood)
         {
         case MOOD_REST:
-            tx = posX;
+            tx = c.posX;
             ty = EV_BY * 0.85f; // sinks to the tank floor
             w = kIntel;
             maxSp = 25.f;
@@ -749,21 +890,21 @@ struct Evolved : Module
 
         case MOOD_WANDER:
         {
-            retarget -= dt;
-            const float rx = tgtX - posX, ry = tgtY - posY;
-            if (retarget <= 0.f || rx * rx + ry * ry < 100.f)
+            c.retarget -= dt;
+            const float rx = c.tgtX - c.posX, ry = c.tgtY - c.posY;
+            if (c.retarget <= 0.f || rx * rx + ry * ry < 100.f)
             {
-                pickWanderTarget();
-                retarget = 3.f + 5.f * random::uniform() * (1.3f - kMotion);
+                pickWanderTarget(c);
+                c.retarget = 3.f + 5.f * random::uniform() * (1.3f - kMotion);
             }
-            tx = tgtX;
-            ty = tgtY;
+            tx = c.tgtX;
+            ty = c.tgtY;
             w = kIntel;
-            maxSp = (20.f + 80.f * kMotion) * (0.5f + 0.5f * energy);
+            maxSp = (20.f + 80.f * kMotion) * (0.5f + 0.5f * c.energy);
             attrX = tx;
             attrY = ty;
             attrK = 0.3f;
-            moodAct = (0.30f + 0.30f * energy) * selfScale;
+            moodAct = (0.30f + 0.30f * c.energy) * selfScale;
             break;
         }
 
@@ -788,7 +929,7 @@ struct Evolved : Module
             if (wary)
             {
                 // keeps its distance and circles the cursor
-                float ux = posX - mX, uy = posY - mY;
+                float ux = c.posX - mXs, uy = c.posY - mYs;
                 float ul = std::sqrt(ux * ux + uy * uy);
                 if (ul < 1.f)
                 {
@@ -798,33 +939,35 @@ struct Evolved : Module
                 }
                 ux /= ul;
                 uy /= ul;
-                tx = mX + ux * 85.f - uy * 20.f * std::sin(t * 1.1f);
-                ty = mY + uy * 85.f + ux * 20.f * std::sin(t * 1.1f);
+                tx = mXs + ux * 85.f - uy * 20.f * std::sin(t * 1.1f);
+                ty = mYs + uy * 85.f + ux * 20.f * std::sin(t * 1.1f);
                 attrK = 0.35f;
             }
             else
             {
                 // follows the cursor and "sniffs" around it once it arrives
                 const float nearK = smooth01(40.f, 8.f, mDist);
-                tx = mX + std::cos(t * 2.2f) * 10.f * nearK;
-                ty = mY + std::sin(t * 2.2f) * 10.f * nearK;
+                tx = mXs + std::cos(t * 2.2f) * 10.f * nearK;
+                ty = mYs + std::sin(t * 2.2f) * 10.f * nearK;
                 attrK = 0.5f + 0.5f * effC;
             }
             w = std::min(1.f, effC * 1.6f);
-            maxSp = (60.f + 140.f * kMotion) * (0.6f + 0.4f * energy);
+            maxSp = (60.f + 140.f * kMotion) * (0.6f + 0.4f * c.energy);
             arrive = 3.f;
-            attrX = mX;
-            attrY = mY;
+            attrX = mXs;
+            attrY = mYs;
             moodAct = wary ? 0.45f : (0.55f + 0.35f * effC);
             break;
         }
 
         case MOOD_DANCE:
-            phase += kMotion * dt * 1.35f * (0.4f + audioAct);
-            if (phase > 2.f * (float)M_PI)
-                phase -= 2.f * (float)M_PI;
-            tx = std::cos(phase) * EV_BX * 0.55f;
-            ty = std::sin(phase * 1.31f) * EV_BY * 0.75f;
+            c.phase += kMotion * dt * 1.35f * (0.4f + audioAct);
+            if (c.phase > 2.f * (float)M_PI)
+                c.phase -= 2.f * (float)M_PI;
+            // every lifeform dances its own path; the stereo balance pushes
+            // the whole dance toward the louder channel
+            tx = std::cos(c.phase + c.seed * 6.283f) * EV_BX * 0.55f + panS * EV_BX * 0.35f;
+            ty = std::sin((c.phase + c.seed * 6.283f) * 1.31f) * EV_BY * 0.75f;
             w = 0.5f + 0.5f * audioAct;
             maxSp = (40.f + 120.f * kMotion) * (0.5f + audioAct);
             arrive = 2.5f;
@@ -837,10 +980,10 @@ struct Evolved : Module
         case MOOD_STARTLE:
         default:
         {
-            float ux = posX - threatX, uy = posY - threatY;
+            float ux = c.posX - c.threatX, uy = c.posY - c.threatY;
             const float ul = std::sqrt(ux * ux + uy * uy) + 1e-3f;
-            tx = posX + ux / ul * 100.f;
-            ty = posY + uy / ul * 100.f;
+            tx = c.posX + ux / ul * 100.f;
+            ty = c.posY + uy / ul * 100.f;
             w = 1.f;
             maxSp = 240.f;
             arrive = 4.f;
@@ -849,12 +992,12 @@ struct Evolved : Module
         }
         }
 
-        lifeAct += (moodAct - lifeAct) * (1.f - std::exp(-dt * (moodAct > lifeAct ? 5.f : 0.6f)));
+        c.lifeAct += (moodAct - c.lifeAct) * (1.f - std::exp(-dt * (moodAct > c.lifeAct ? 5.f : 0.6f)));
 
         // ---- steering (target blends with the tank centre by the weight w) ----
         const float gx = clampT(tx * w, -EV_BX, EV_BX);
         const float gy = clampT(ty * w, -EV_BY, EV_BY);
-        const float dx = gx - posX, dy = gy - posY;
+        const float dx = gx - c.posX, dy = gy - c.posY;
         const float dist = std::sqrt(dx * dx + dy * dy);
         const float sp = std::min(maxSp, dist * arrive);
         float dvx = 0.f, dvy = 0.f;
@@ -863,38 +1006,63 @@ struct Evolved : Module
             dvx = dx / dist * sp;
             dvy = dy / dist * sp;
         }
-        const float drift = 3.f * (0.3f + lifeAct); // never perfectly still
-        dvx += std::sin(t * 0.61f + 1.3f) * drift;
-        dvy += std::sin(t * 0.83f) * drift * 0.6f;
+        const float drift = 3.f * (0.3f + c.lifeAct); // never perfectly still
+        dvx += std::sin(t * 0.61f + 1.3f + c.seed * 9.f) * drift;
+        dvy += std::sin(t * 0.83f + c.seed * 5.f) * drift * 0.6f;
+
+        // soft personal space: lifeforms gently push each other apart
+        for (int j = 0; j < EV_SLOTS; ++j)
+        {
+            if (j == idx || !cr[j].active)
+                continue;
+            float sx = c.posX - cr[j].posX, sy = c.posY - cr[j].posY;
+            const float sd = std::sqrt(sx * sx + sy * sy);
+            if (sd < 95.f)
+            {
+                if (sd < 0.5f)
+                {
+                    sx = std::cos(c.seed * 6.283f);
+                    sy = std::sin(c.seed * 6.283f);
+                }
+                else
+                {
+                    sx /= sd;
+                    sy /= sd;
+                }
+                const float push = (95.f - sd) / 95.f;
+                dvx += sx * push * 70.f;
+                dvy += sy * push * 70.f;
+            }
+        }
 
         const float accK = 1.f - std::exp(-dt * (5.f - 3.f * kVisc));
-        velX += (dvx - velX) * accK;
-        velY += (dvy - velY) * accK;
-        posX += velX * dt;
-        posY += velY * dt;
-        if (posX > EV_BX)
+        c.velX += (dvx - c.velX) * accK;
+        c.velY += (dvy - c.velY) * accK;
+        c.posX += c.velX * dt;
+        c.posY += c.velY * dt;
+        if (c.posX > EV_BX)
         {
-            posX = EV_BX;
-            if (velX > 0.f)
-                velX *= -0.3f;
+            c.posX = EV_BX;
+            if (c.velX > 0.f)
+                c.velX *= -0.3f;
         }
-        if (posX < -EV_BX)
+        if (c.posX < -EV_BX)
         {
-            posX = -EV_BX;
-            if (velX < 0.f)
-                velX *= -0.3f;
+            c.posX = -EV_BX;
+            if (c.velX < 0.f)
+                c.velX *= -0.3f;
         }
-        if (posY > EV_BY)
+        if (c.posY > EV_BY)
         {
-            posY = EV_BY;
-            if (velY > 0.f)
-                velY *= -0.3f;
+            c.posY = EV_BY;
+            if (c.velY > 0.f)
+                c.velY *= -0.3f;
         }
-        if (posY < -EV_BY)
+        if (c.posY < -EV_BY)
         {
-            posY = -EV_BY;
-            if (velY < 0.f)
-                velY *= -0.3f;
+            c.posY = -EV_BY;
+            if (c.velY < 0.f)
+                c.velY *= -0.3f;
         }
 
         // ---- eating ----
@@ -902,17 +1070,179 @@ struct Evolved : Module
         {
             if (!falive[i])
                 continue;
-            const float ex = fx[i] - posX, ey = fy[i] - posY;
+            const float ex = fx[i] - c.posX, ey = fy[i] - c.posY;
             if (ex * ex + ey * ey < 20.f * 20.f)
-                eatFood(i);
+                eatFood(i, idx);
         }
 
-        attrXA.store(attrX);
-        attrYA.store(attrY);
-        attrKA.store(attrK);
+        c.attrX = attrX;
+        c.attrY = attrY;
+        c.attrK = attrK;
+
+        // ---- after eating a lot: bud a baby ----
+        if (c.eaten >= 3.f && c.energy > 0.6f && c.age > 8.f && birthCool <= 0.f && c.mood != MOOD_STARTLE)
+            tryBirth(idx);
     }
 
-    // Publishes the brain and the analysis to the UI thread.
+    // ------------------------------------------------------------------
+    //  The brain: runs at control rate (every EV_TICK samples)
+    // ------------------------------------------------------------------
+    void brainStep(float dt)
+    {
+        t += dt;
+
+        // ---- sound activity ----
+        const float level = env * (0.4f + kSens) + punch * 0.2f;
+        const float actT = audioReactive ? std::max(smooth01(0.008f, 0.09f, level), pulseFlash) : 0.f;
+        audioAct += (actT - audioAct) * (1.f - std::exp(-(actT > audioAct ? 30.f : 1.0f) * dt));
+
+        // ---- stereo balance ----
+        const float tot = envL + envR;
+        const float panT = (audioReactive && tot > 0.02f) ? (envR - envL) / tot : 0.f;
+        panS += (panT - panS) * (1.f - std::exp(-dt / 0.25f));
+
+        // ---- onset detector ----
+        onsetCool -= dt;
+        onsetRef += (env - onsetRef) * (1.f - std::exp(-dt / 0.12f));
+        if (audioReactive && onsetCool <= 0.f && env > 0.03f && (env - onsetRef) > 0.05f + 0.25f * onsetRef)
+        {
+            onsetCool = 0.07f;
+            onsetRef = env;
+            registerHit(clampT(peakHold * (0.6f + kSens), 0.f, 1.f), false);
+        }
+        if (pendingKick)
+        {
+            pendingKick = false;
+            registerHit(1.f, true);
+        }
+
+        // ---- decays & timers ----
+        punch *= std::exp(-dt * 6.f);
+        beatFlash *= std::exp(-dt * 5.f);
+        foodCool -= dt;
+        birthCool -= dt;
+
+        // ---- tempo clock: predicts the next beat even when a hit is missing ----
+        beatSince += dt;
+        beatConf -= dt * (audioAct > 0.1f ? 0.05f : 0.4f);
+        beatConf = clampT(beatConf, 0.f, 1.f);
+        beatPhase += dt / beatPeriod;
+        if (beatPhase >= 1.f)
+        {
+            beatPhase -= 1.f;
+            if (audioReactive && beatConf > 0.5f && beatSince > 0.6f * beatPeriod)
+            {
+                beatFlash = std::max(beatFlash, 0.7f * beatConf);
+                for (int i = 0; i < EV_SLOTS; ++i)
+                    if (cr[i].active && !cr[i].dying)
+                        cr[i].velY -= 25.f * beatConf * (0.3f + 0.7f * kIntel); // anticipation hop
+            }
+        }
+
+        // ---- food pellets ----
+        foodTimer -= dt;
+        if (kFood > 0.02f && foodTimer <= 0.f)
+        {
+            spawnFood();
+            const float pop = (float)std::max(1, aliveCount());
+            foodTimer = (4.f + 22.f * (1.f - kFood)) * (0.6f + 0.8f * random::uniform()) / (0.6f + 0.4f * pop);
+        }
+        for (int i = 0; i < EV_FOODS; ++i)
+        {
+            if (!falive[i])
+                continue;
+            fage[i] += dt;
+            if (fy[i] < fty[i])
+                fy[i] = std::min(fty[i], fy[i] + 28.f * dt);
+            if (fage[i] > 30.f)
+                falive[i] = false;
+        }
+
+        // ---- sensing the mouse: the nearest living creature notices it ----
+        mOn = mouseEnabled && mouseHover.load() && kCurio > 0.03f;
+        mXs = mouseX.load();
+        mYs = mouseY.load();
+        mSpd = mouseSpeed.load();
+        int curiousIdx = -1;
+        float mDist = 1e9f;
+        if (mOn)
+        {
+            for (int i = 0; i < EV_SLOTS; ++i)
+            {
+                if (!cr[i].active || cr[i].dying)
+                    continue;
+                const float dx = mXs - cr[i].posX, dy = mYs - cr[i].posY;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                if (d < mDist)
+                {
+                    mDist = d;
+                    curiousIdx = i;
+                }
+            }
+        }
+
+        // trust: gentle cursor earns it, aggressive cursor near the creature loses it
+        if (mOn && curiousIdx >= 0)
+        {
+            if (mSpd < 220.f)
+                trust += 0.05f * dt;
+            else if (mSpd > 520.f && mDist < 140.f)
+                trust -= 0.30f * dt;
+            Creature &cc = cr[curiousIdx];
+            if (mSpd > 800.f && mDist < 80.f && trust < 0.55f && cc.startleTimer <= 0.f && cc.startleCool <= 0.f)
+                startle(cc, mXs, mYs, 1.f);
+        }
+        else
+        {
+            trust += (0.6f - trust) * dt * 0.01f;
+        }
+        trust = clampT(trust, 0.f, 1.f);
+        effC = kCurio * (0.25f + 0.75f * trust);
+
+        // ---- manual birth request (context menu) ----
+        if (pendingBirth)
+        {
+            pendingBirth = false;
+            int best = -1;
+            float ba = -1.f;
+            for (int i = 0; i < EV_SLOTS; ++i)
+                if (cr[i].active && !cr[i].dying && cr[i].age > ba)
+                {
+                    best = i;
+                    ba = cr[i].age;
+                }
+            if (best >= 0)
+                tryBirth(best);
+        }
+
+        // ---- every lifeform thinks ----
+        eatFlashAny = 0.f;
+        for (int i = 0; i < EV_SLOTS; ++i)
+        {
+            if (!cr[i].active)
+                continue;
+            stepCreature(i, dt, curiousIdx);
+            if (cr[i].active)
+                eatFlashAny = std::max(eatFlashAny, cr[i].eatFlash);
+        }
+
+        // ---- oldest first, for the poly outputs ----
+        ordN = 0;
+        for (int i = 0; i < EV_SLOTS; ++i)
+        {
+            if (!cr[i].active || cr[i].dying)
+                continue;
+            int k = ordN++;
+            while (k > 0 && cr[ord[k - 1]].age < cr[i].age)
+            {
+                ord[k] = ord[k - 1];
+                --k;
+            }
+            ord[k] = i;
+        }
+    }
+
+    // Publishes the brains and the analysis to the UI thread.
     void publish()
     {
         envSmoothed.store(env);
@@ -921,15 +1251,8 @@ struct Evolved : Module
         lowSmoothed.store(clampT(eLow, 0.f, 1.5f));
         midSmoothed.store(clampT(eMid, 0.f, 1.5f));
         highSmoothed.store(clampT(eHigh, 0.f, 1.5f));
-        posXA.store(posX);
-        posYA.store(posY);
-        velXA.store(velX);
-        velYA.store(velY);
-        energyA.store(energy);
         trustA.store(trust);
-        lifeActA.store(lifeAct);
         audioActA.store(audioAct);
-        eatFlashA.store(eatFlash);
         beatFlashA.store(beatFlash);
         beatConfA.store(beatConf);
         viscA.store(kVisc);
@@ -940,7 +1263,29 @@ struct Evolved : Module
         sizeA.store(kSize);
         curioA.store(kCurio);
         intelA.store(kIntel);
-        moodA.store((int)mood);
+
+        for (int i = 0; i < EV_SLOTS; ++i)
+        {
+            const Creature &c = cr[i];
+            Pub &P = pub[i];
+            P.active.store(c.active ? 1 : 0);
+            P.gen.store(c.gen);
+            P.parent.store(c.parent);
+            P.x.store(c.posX);
+            P.y.store(c.posY);
+            P.vx.store(c.velX);
+            P.vy.store(c.velY);
+            P.life.store(c.lifeAct);
+            P.ax.store(c.attrX);
+            P.ay.store(c.attrY);
+            P.ak.store(c.attrK);
+            P.energy.store(c.energy);
+            P.eat.store(c.eatFlash);
+            P.age.store(c.age);
+            P.dying.store(c.dying ? clampT(c.dieT / EV_DIE_T, 0.f, 1.f) : 0.f);
+            P.mood.store((int)c.mood);
+        }
+
         for (int i = 0; i < EV_FOODS; ++i)
         {
             float show = 0.f;
@@ -979,15 +1324,32 @@ struct Evolved : Module
         prevMouseButton = mousePressed;
         lights[MOUSE_LIGHT].setBrightness(mouseEnabled ? 1.f : 0.f);
 
+        const bool glowPressed = params[GLOW_PARAM].getValue() > 0.5f;
+        if (glowPressed && !prevGlowButton)
+            glowEnabled = !glowEnabled;
+        prevGlowButton = glowPressed;
+        lights[GLOW_LIGHT].setBrightness(glowEnabled ? 1.f : 0.f);
+
         const bool resetPressed = params[RESET_PARAM].getValue() > 0.5f;
         if (resetPressed && !prevResetButton)
             resetBrain();
         prevResetButton = resetPressed;
 
-        // ---- audio analysis ----
-        const float in = inputs[AUDIO_INPUT].getVoltage() / 5.f;
-        const float rect = std::fabs(in);
+        // ---- audio analysis (stereo in, mono analysis, L/R balance) ----
+        const bool hasL = inputs[AUDIO_INPUT].isConnected();
+        const bool hasR = inputs[AUDIO_R_INPUT].isConnected();
+        float inL = inputs[AUDIO_INPUT].getVoltage() / 5.f;
+        float inR = inputs[AUDIO_R_INPUT].getVoltage() / 5.f;
+        if (hasL && !hasR)
+            inR = inL;
+        else if (hasR && !hasL)
+            inL = inR;
+        const float in = 0.5f * (inL + inR);
+        const float rectL = std::fabs(inL), rectR = std::fabs(inR);
+        const float rect = 0.5f * (rectL + rectR);
         env += (rect - env) * (rect > env ? cAtk : cRel);
+        envL += (rectL - envL) * (rectL > envL ? cAtk : cRel);
+        envR += (rectR - envR) * (rectR > envR ? cAtk : cRel);
         peakHold = std::max(rect, peakHold * cPeak);
 
         // three bands: low < 180 Hz < mid < 2.2 kHz < high
@@ -1016,7 +1378,7 @@ struct Evolved : Module
         if (!paused)
         {
             const float audioBoost = audioReactive ? env * kSens * 1.1f : 0.f;
-            const float fieldTarget = clampT(kField + audioBoost + pulseFlash * 0.75f + beatFlash * 0.35f * kIntel + eatFlash * 0.25f, 0.f, 1.f);
+            const float fieldTarget = clampT(kField + audioBoost + pulseFlash * 0.75f + beatFlash * 0.35f * kIntel + eatFlashAny * 0.25f, 0.f, 1.f);
             field += (fieldTarget - field) * cField;
         }
 
@@ -1030,11 +1392,29 @@ struct Evolved : Module
             publish();
         }
 
+        // ---- outputs (X / Y / ENERGY are polyphonic: one channel per lifeform) ----
+        const int nch = std::max(1, ordN);
+        outputs[X_OUTPUT].setChannels(nch);
+        outputs[Y_OUTPUT].setChannels(nch);
+        outputs[ENERGY_OUTPUT].setChannels(nch);
+        for (int ch = 0; ch < nch; ++ch)
+        {
+            if (ch < ordN)
+            {
+                const Creature &c = cr[ord[ch]];
+                outputs[X_OUTPUT].setVoltage(clampT(c.posX / EV_BX, -1.f, 1.f) * 5.f, ch);
+                outputs[Y_OUTPUT].setVoltage(clampT(c.posY / EV_BY, -1.f, 1.f) * 5.f, ch);
+                outputs[ENERGY_OUTPUT].setVoltage(c.energy * 10.f, ch);
+            }
+            else
+            {
+                outputs[X_OUTPUT].setVoltage(0.f, ch);
+                outputs[Y_OUTPUT].setVoltage(0.f, ch);
+                outputs[ENERGY_OUTPUT].setVoltage(0.f, ch);
+            }
+        }
         outputs[ENV_OUTPUT].setVoltage(clampT(env * 10.f, 0.f, 10.f));
         outputs[FIELD_OUTPUT].setVoltage(field * 10.f);
-        outputs[X_OUTPUT].setVoltage(clampT(posX / EV_BX, -1.f, 1.f) * 5.f);
-        outputs[Y_OUTPUT].setVoltage(clampT(posY / EV_BY, -1.f, 1.f) * 5.f);
-        outputs[ENERGY_OUTPUT].setVoltage(energy * 10.f);
         outputs[EAT_OUTPUT].setVoltage(eatPulse.process(args.sampleTime) ? 10.f : 0.f);
     }
 };
@@ -1077,6 +1457,21 @@ namespace
                   M.m[6] * v.x + M.m[7] * v.y + M.m[8] * v.z);
     }
 
+    // Glow colour of each lifeform (violet, magenta, blue) and helpers.
+    struct Rgb
+    {
+        int r, g, b;
+    };
+    const Rgb EV_HUES[3] = {{150, 60, 255}, {255, 70, 190}, {60, 170, 255}};
+    inline Rgb mixW(Rgb c, float k)
+    {
+        Rgb o;
+        o.r = (int)(c.r + (255 - c.r) * k);
+        o.g = (int)(c.g + (255 - c.g) * k);
+        o.b = (int)(c.b + (255 - c.b) * k);
+        return o;
+    }
+
     // Knob table entry: display name, parameter ID and CV input ID.
     struct EvKnobDef
     {
@@ -1097,11 +1492,11 @@ namespace
         {"SIZE", Evolved::SIZE_PARAM, Evolved::SIZE_CV},
     };
 
-    const char *EV_IO_LABELS[12] = {"AUDIO", "PULSE", "ENV", "FIELD", "X", "Y", "ENERGY", "EAT", "PAUSE", "RESET", "REACT", "MOUSE"};
+    const char *EV_IO_LABELS[EV_IO_N] = {"IN L", "IN R", "PULSE", "ENV", "FIELD", "X", "Y", "ENERGY", "EAT", "PAUSE", "RESET", "REACT", "MOUSE", "GLOW"};
     const char *EV_MOOD_NAMES[6] = {"RESTING", "WANDERING", "HUNTING", "CURIOUS", "DANCING", "STARTLED"};
 
     // =====================================================================
-    //  Ferrofluid display - 3D tumbling creature in a rectangular tank
+    //  Ferrofluid display - 3D elastic creatures in a rectangular tank
     // =====================================================================
     struct EvolvedDisplay : TransparentWidget
     {
@@ -1109,10 +1504,10 @@ namespace
         {
             N_SPIKES = 160,
             N_DROPS = 16,
-            LAT = 48, // surface resolution (was 16)
-            LON = 96, // (was 32)
+            LAT = 40, // surface resolution
+            LON = 80,
             GN = LAT * LON,
-            NB = 256 // silhouette bins (was 96)
+            NB = 256 // silhouette bins
         };
 
         struct Spike
@@ -1132,49 +1527,70 @@ namespace
             float x, y, sc, z, vis;
         };
 
-        Spike spikes[N_SPIKES];
-        Drop drops[N_DROPS];
+        // Values shared by all bodies, read once per frame.
+        struct Shared
+        {
+            float field = 0.58f, env = 0.1f, pulse = 0.f, low = 0.2f, mid = 0.1f, high = 0.05f;
+            float visc = 0.5f, spikeAmt = 0.65f, sens = 0.65f, motion = 0.45f, sizeK = 0.5f;
+            float beatF = 0.f, beatC = 0.f, onset = 0.f;
+            bool audio = true, hit = false, kick = false;
+        } S;
+
+        // Everything needed to draw and animate one lifeform.
+        struct Body
+        {
+            Spike spikes[N_SPIKES];
+            Drop drops[N_DROPS];
+            V3 wpos[GN];
+            V3 wnorm[GN];
+            float psx[GN], psy[GN], psc[GN];
+            float sil[NB];
+
+            M3 Rm;
+            V3 om, magD, velD, ja;
+
+            bool shown = false;
+            int gen = -1, hue = 0, parent = -1, lastEatSeq = 0, mood = Evolved::MOOD_WANDER;
+            float seed = 0.f, indiv = 1.f, age = 10.f;
+
+            float wt = 0.f, bodyBase = 16.f, fullR = 16.f, wobAmt = 0.1f, stretch = 0.f, tail = 0.f;
+            float magA = 0.f, magLen = 0.f;
+            float offX = 0.f, offY = 0.f; // body centre relative to tank centre
+            float bx = 0.f, by = 0.f, bvx = 0.f, bvy = 0.f;
+            float slX = 0.f, slY = 0.f, slVX = 0.f, slVY = 0.f; // slosh (soft-body lag)
+            float act = 0.f, calmK = 1.f, spinVel = 0.f, ripAmt = 0.f, ell = 0.12f;
+            float punch = 0.f, eatF = 0.f, energy = 0.7f;
+            float grow = 1.f, dieK = 0.f, scale = 1.f;
+
+            // elastic springs (underdamped, so they overshoot and wobble)
+            float vsS = 0.f, vsV = 0.f; // stretch along the swimming direction
+            float brS = 0.f, brV = 0.f; // breathing / volume pulse
+            float jelS = 0.f, jelV = 0.f; // jelly quadrupole wobble
+        };
+
+        // A death (kind 0) or birth (kind 1) effect.
+        struct Burst
+        {
+            bool on = false;
+            int kind = 0, hue = 0;
+            float x = 0.f, y = 0.f, r = 20.f, age = 0.f, life = 2.2f, seed = 0.f;
+        };
+
+        Body bodies[EV_SLOTS];
+        Burst bursts[8];
+        int burstHead = 0;
 
         V3 ldir[GN];
-        V3 wpos[GN];
-        V3 wnorm[GN];
-        float psx[GN], psy[GN], psc[GN];
         float lw[GN]; // sin(latitude): evens out highlight density near the poles
-        float sil[NB];
-
-        M3 Rm;
-        V3 om;
-        V3 Lv, Hv, H2v, magD, velD;
+        V3 Lv, Hv, H2v;
 
         Evolved *module = nullptr;
         float t = 0.f;
         double lastTime = 0.0;
 
-        int lastHitSeq = 0, lastKickSeq = 0, lastEatSeq = 0, lastResetSeq = 0;
+        int lastHitSeq = 0, lastKickSeq = 0, lastResetSeq = 0;
 
-        // shared geometry / state for the draw code
-        float bodyBase = 16.f;
-        float wobAmt = 0.08f;
-        float stretch = 0.f;
-        float vStr = 0.f;
-        float magA = 0.f, magLen = 0.f;
-        float offX = 0.f, offY = 0.f;                       // total offset of the body centre from tank centre
-        float bx = 0.f, by = 0.f;                           // brain position
-        float bvx = 0.f, bvy = 0.f;                         // brain velocity
-        float slX = 0.f, slY = 0.f, slVX = 0.f, slVY = 0.f; // slosh (soft-body lag)
-
-        float act = 0.f;
-        float calmK = 1.f;
-        float wt = 0.f;
-        float spinVel = 0.f;
-        float ripAmt = 0.f;
-        float ell = 0.12f;
-        float punch = 0.f;
-        float eatF = 0.f;
-        float glowK = 0.f; // 0 = room bright, 1 = pitch dark: purple bioluminescence amount
-        int mood = Evolved::MOOD_WANDER;
-        float trust = 0.6f;
-        float energy = 0.7f;
+        float glowK = 0.f; // 0 = no glow, 1 = full purple bioluminescence
 
         // mouse sensing
         float mouseSense = 0.f;
@@ -1189,25 +1605,10 @@ namespace
             box.pos = Vec(EV_DISP_X, EV_DISP_Y);
             box.size = Vec(EV_DISP_W, EV_DISP_H);
 
-            std::memset(ldir, 0, sizeof(ldir));
-            std::memset(wpos, 0, sizeof(wpos));
-            std::memset(wnorm, 0, sizeof(wnorm));
-            std::memset(psx, 0, sizeof(psx));
-            std::memset(psy, 0, sizeof(psy));
-            std::memset(psc, 0, sizeof(psc));
-            std::memset(sil, 0, sizeof(sil));
-
-            const float I[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
-            std::memcpy(Rm.m, I, sizeof(I));
-            om = v3(0.3f, 0.7f, 0.1f);
-            rotateBy(v3(0.5f, 0.8f, 0.2f), 1.f);
-
             Lv = norm3(v3(-0.5f, -0.6f, 0.62f));
             Hv = norm3(Lv + v3(0.f, 0.f, 1.f));
             const V3 L2 = norm3(v3(0.6f, 0.5f, 0.55f));
             H2v = norm3(L2 + v3(0.f, 0.f, 1.f));
-            magD = norm3(v3(0.8f, 0.f, 0.6f));
-            velD = v3(1.f, 0.f, 0.f);
 
             for (int i = 0; i < LAT; ++i)
             {
@@ -1219,60 +1620,6 @@ namespace
                     lw[i * LON + j] = std::sin(th);
                 }
             }
-
-            for (int i = 0; i < N_SPIKES; ++i)
-            {
-                Spike &s = spikes[i];
-                const float y = 1.f - 2.f * ((float)i + 0.5f) / (float)N_SPIKES;
-                const float rr = std::sqrt(std::max(0.f, 1.f - y * y));
-                const float ph = (float)i * 2.399963f;
-                s.d = v3(std::cos(ph) * rr, y, std::sin(ph) * rr);
-                s.rnd = hash1(i * 3.3f + 1.f);
-                s.phase = hash1(i * 5.1f) * 2.f * (float)M_PI;
-                s.h = s.v = 0.f;
-                s.bx = s.by = s.tx = s.ty = s.hw = s.spec = s.lit = 0.f;
-                s.front = true;
-                s.vis = false;
-            }
-
-            for (int i = 0; i < N_DROPS; ++i)
-            {
-                Drop &d = drops[i];
-                const V3 n = norm3(v3(hash1(i * 1.9f) - 0.5f, hash1(i * 2.9f + 1.f) - 0.5f, hash1(i * 3.9f + 2.f) - 0.5f));
-                const V3 helper = (std::fabs(n.y) < 0.9f) ? v3(0.f, 1.f, 0.f) : v3(1.f, 0.f, 0.f);
-                d.e1 = norm3(cross3(n, helper));
-                d.e2 = cross3(n, d.e1);
-                d.ang = hash1(i * 9.1f) * 2.f * (float)M_PI;
-                d.rest = EV_REF_R * (0.62f + 0.26f * hash1(i * 2.2f));
-                d.dist = d.rest;
-                d.r = (i < 3) ? (2.6f + 2.0f * hash1(i * 4.4f))
-                              : (0.8f + 1.5f * hash1(i * 6.6f));
-                d.dv = 0.f;
-                d.w = (hash1(i * 7.7f) - 0.5f) * 0.9f;
-                d.phase = hash1(i * 8.8f) * 6.2832f;
-                d.x = d.y = d.z = 0.f;
-                d.sc = 1.f;
-                d.vis = 1.f;
-            }
-
-            stepPhysics(1.f / 60.f);
-        }
-
-        // Resets spike heights, droplet distances and slosh (RESET button).
-        void resetLife()
-        {
-            for (int i = 0; i < N_SPIKES; ++i)
-            {
-                spikes[i].h = 0.f;
-                spikes[i].v = 0.f;
-            }
-            for (int i = 0; i < N_DROPS; ++i)
-            {
-                drops[i].dist = drops[i].rest;
-                drops[i].dv = 0.f;
-            }
-            punch = 0.f;
-            slX = slY = slVX = slVY = 0.f;
         }
 
         // ---- 3D helpers ----
@@ -1283,7 +1630,7 @@ namespace
             y = P.y * s;
         }
 
-        void rotateBy(V3 w, float dt)
+        static void rotateBody(Body &b, V3 w, float dt)
         {
             const float wl = len3(w);
             const float ang = wl * dt;
@@ -1301,218 +1648,372 @@ namespace
                 {
                     float sum = 0.f;
                     for (int l = 0; l < 3; ++l)
-                        sum += Q[i * 3 + l] * Rm.m[l * 3 + j];
+                        sum += Q[i * 3 + l] * b.Rm.m[l * 3 + j];
                     N[i * 3 + j] = sum;
                 }
             V3 r0 = norm3(v3(N[0], N[1], N[2]));
             V3 r1 = v3(N[3], N[4], N[5]);
             r1 = norm3(r1 - r0 * dot3(r1, r0));
             const V3 r2 = cross3(r0, r1);
-            Rm.m[0] = r0.x;
-            Rm.m[1] = r0.y;
-            Rm.m[2] = r0.z;
-            Rm.m[3] = r1.x;
-            Rm.m[4] = r1.y;
-            Rm.m[5] = r1.z;
-            Rm.m[6] = r2.x;
-            Rm.m[7] = r2.y;
-            Rm.m[8] = r2.z;
+            b.Rm.m[0] = r0.x;
+            b.Rm.m[1] = r0.y;
+            b.Rm.m[2] = r0.z;
+            b.Rm.m[3] = r1.x;
+            b.Rm.m[4] = r1.y;
+            b.Rm.m[5] = r1.z;
+            b.Rm.m[6] = r2.x;
+            b.Rm.m[7] = r2.y;
+            b.Rm.m[8] = r2.z;
+        }
+
+        // Starts a death / birth effect at (x, y) relative to the tank centre.
+        void spawnBurst(int kind, float x, float y, float r, int hue, float seed)
+        {
+            Burst &u = bursts[burstHead];
+            burstHead = (burstHead + 1) % 8;
+            u.on = true;
+            u.kind = kind;
+            u.x = x;
+            u.y = y;
+            u.r = r;
+            u.hue = hue;
+            u.age = 0.f;
+            u.life = (kind == 0) ? 2.4f : 1.1f;
+            u.seed = seed;
+        }
+
+        // (Re)creates the body in a slot: fresh rotation, spikes, droplets,
+        // springs. Called when a new lifeform takes the slot.
+        void initBody(Body &b, int slot, int gen)
+        {
+            b.gen = gen;
+            b.shown = true;
+            b.seed = hash1((float)gen * 1.37f + (float)slot * 0.71f + 0.3f);
+            b.indiv = 0.88f + 0.24f * hash1(b.seed * 91.f + 2.f);
+            b.hue = ((gen % 3) + 3) % 3;
+            b.parent = -1;
+            b.lastEatSeq = module ? module->pub[slot].eatSeq.load() : 0;
+            b.age = 10.f;
+
+            const float I[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+            std::memcpy(b.Rm.m, I, sizeof(I));
+            b.om = v3(0.3f, 0.7f, 0.1f);
+            rotateBody(b, v3(0.5f + b.seed, 0.8f, 0.2f + 0.5f * b.seed), 1.f);
+            b.magD = norm3(v3(0.8f, 0.f, 0.6f));
+            b.velD = v3(1.f, 0.f, 0.f);
+            b.ja = v3(1.f, 0.f, 0.f);
+
+            b.wt = b.seed * 20.f;
+            b.bodyBase = b.fullR = 16.f;
+            b.wobAmt = 0.1f;
+            b.stretch = b.tail = 0.f;
+            b.magA = b.magLen = 0.f;
+            b.slX = b.slY = b.slVX = b.slVY = 0.f;
+            b.act = 0.f;
+            b.calmK = 1.f;
+            b.spinVel = b.ripAmt = 0.f;
+            b.ell = 0.12f;
+            b.punch = b.eatF = 0.f;
+            b.grow = 1.f;
+            b.dieK = 0.f;
+            b.scale = 1.f;
+            b.vsS = b.vsV = b.brS = b.brV = b.jelS = b.jelV = 0.f;
+
+            const float sd = b.seed * 31.f;
+            for (int i = 0; i < N_SPIKES; ++i)
+            {
+                Spike &s = b.spikes[i];
+                const float y = 1.f - 2.f * ((float)i + 0.5f) / (float)N_SPIKES;
+                const float rr = std::sqrt(std::max(0.f, 1.f - y * y));
+                const float ph = (float)i * 2.399963f;
+                s.d = v3(std::cos(ph) * rr, y, std::sin(ph) * rr);
+                s.rnd = hash1(i * 3.3f + 1.f + sd);
+                s.phase = hash1(i * 5.1f + sd) * 2.f * (float)M_PI;
+                s.h = s.v = 0.f;
+                s.bx = s.by = s.tx = s.ty = s.hw = s.spec = s.lit = 0.f;
+                s.front = true;
+                s.vis = false;
+            }
+
+            for (int i = 0; i < N_DROPS; ++i)
+            {
+                Drop &d = b.drops[i];
+                const V3 n = norm3(v3(hash1(i * 1.9f + sd) - 0.5f, hash1(i * 2.9f + 1.f + sd) - 0.5f, hash1(i * 3.9f + 2.f + sd) - 0.5f));
+                const V3 helper = (std::fabs(n.y) < 0.9f) ? v3(0.f, 1.f, 0.f) : v3(1.f, 0.f, 0.f);
+                d.e1 = norm3(cross3(n, helper));
+                d.e2 = cross3(n, d.e1);
+                d.ang = hash1(i * 9.1f + sd) * 2.f * (float)M_PI;
+                d.rest = EV_REF_R * (0.62f + 0.26f * hash1(i * 2.2f + sd));
+                d.dist = d.rest;
+                d.r = (i < 3) ? (2.6f + 2.0f * hash1(i * 4.4f + sd))
+                              : (0.8f + 1.5f * hash1(i * 6.6f + sd));
+                d.dv = 0.f;
+                d.w = (hash1(i * 7.7f + sd) - 0.5f) * 0.9f;
+                d.phase = hash1(i * 8.8f + sd) * 6.2832f;
+                d.x = d.y = d.z = 0.f;
+                d.sc = 1.f;
+                d.vis = 1.f;
+            }
         }
 
         // Radius of the body surface at local direction d (world direction wd):
-        // wobble, ripple, ellipse, stretch toward the attractor and a
-        // squash-and-stretch along the swimming direction.
-        float surfaceR(const V3 &d, const V3 &wd) const
+        // wobble, ripple, ellipse, stretch toward the attractor, elastic
+        // squash-and-stretch with a teardrop tail along the swimming
+        // direction, a jelly wobble and a breathing pulse.
+        float surfaceR(const Body &b, const V3 &d, const V3 &wd) const
         {
-            const float n = std::sin(2.1f * d.x + 1.7f * d.y + wt * 0.90f) * 0.50f + std::sin(3.2f * d.y - 2.4f * d.z - wt * 1.30f + 1.7f) * 0.30f + std::sin(1.6f * d.z + 2.2f * d.x + wt * 0.55f) * 0.40f + std::sin(5.0f * d.x + 4.1f * d.y + 3.7f * d.z + wt * 2.10f) * 0.12f;
-            const float al = std::max(0.f, dot3(wd, magD));
-            const float av = dot3(wd, velD);
-            const float r = bodyBase * (1.f + wobAmt * n + ripAmt * std::sin(7.f * d.y - wt * 7.f + 2.f * d.x) + ell * (1.5f * d.x * d.x - 0.5f) + stretch * al * al * al + vStr * (av * av - 0.3f));
+            const float wt = b.wt;
+            const float n = std::sin(2.1f * d.x + 1.7f * d.y + wt * 0.90f + b.seed * 6.f) * 0.50f + std::sin(3.2f * d.y - 2.4f * d.z - wt * 1.30f + 1.7f) * 0.30f + std::sin(1.6f * d.z + 2.2f * d.x + wt * 0.55f) * 0.40f + std::sin(1.2f * d.x - 1.1f * d.z + wt * 0.40f + 2.f) * 0.30f + std::sin(5.0f * d.x + 4.1f * d.y + 3.7f * d.z + wt * 2.10f) * 0.12f;
+            const float al = std::max(0.f, dot3(wd, b.magD));
+            const float av = dot3(wd, b.velD);
+            const float jd = dot3(wd, b.ja);
+            const float behind = std::max(0.f, -av);
+            const float r = b.bodyBase * (1.f + b.wobAmt * n + b.ripAmt * std::sin(7.f * d.y - wt * 7.f + 2.f * d.x) + b.ell * (1.5f * d.x * d.x - 0.5f) + b.stretch * al * al * al + b.vsS * (av * av - 0.3f) + b.tail * behind * behind * behind + b.jelS * (1.5f * jd * jd - 0.5f) + b.brS);
             return std::min(r, EV_TANK_H * 0.30f);
         }
 
-        // Reads the module (or runs a demo when no module), senses the mouse
-        // events, and advances body physics, spikes and droplets.
-        void stepPhysics(float dt)
+        // Reads the shared module state once per frame.
+        void readShared()
         {
-            t += dt;
+            S.hit = S.kick = false;
+            S.onset = 0.f;
+            Evolved *m = module;
+            if (!m)
+            {
+                S.audio = true;
+                return;
+            }
+            S.field = m->fieldSmoothed.load();
+            S.env = m->envSmoothed.load();
+            S.pulse = m->pulseSmoothed.load();
+            S.low = m->lowSmoothed.load();
+            S.mid = m->midSmoothed.load();
+            S.high = m->highSmoothed.load();
+            S.visc = m->viscA.load();
+            S.spikeAmt = m->spikesA.load();
+            S.sens = m->sensA.load();
+            S.motion = m->motionA.load();
+            S.sizeK = m->sizeA.load();
+            S.audio = m->audioReactive;
+            S.beatF = m->beatFlashA.load();
+            S.beatC = m->beatConfA.load();
+
+            const int hs = m->hitSeq.load();
+            if (hs != lastHitSeq)
+            {
+                S.hit = true;
+                S.onset = m->hitStr.load();
+                lastHitSeq = hs;
+            }
+            const int ks = m->kickSeq.load();
+            if (ks != lastKickSeq)
+            {
+                S.kick = true;
+                lastKickSeq = ks;
+            }
+        }
+
+        // Advances one body: elastic springs, tumble, spikes, droplets.
+        void stepBody(Body &b, int slot, float dt)
+        {
             const float R = EV_REF_R;
             Evolved *m = module;
 
-            // ---- read state ----
-            float field = 0.58f, env = 0.1f, pulse = 0.f, low = 0.2f, mid = 0.1f, high = 0.05f;
-            float visc = 0.5f, spikeAmt = 0.65f, sens = 0.65f, motion = 0.45f, sizeK = 0.5f;
             float life = 0.6f, audioAct = 0.f;
             float attrX = 0.f, attrY = 0.f, attrK = 0.3f;
-            float beatF = 0.f, beatC = 0.f;
-            bool audio = true;
-            eatF = 0.f;
-            mood = Evolved::MOOD_WANDER;
-            trust = 0.6f;
-            energy = 0.7f;
-
-            bool hit = false, kick = false, ate = false;
-            float onset = 0.f;
+            float dyingK = 0.f;
+            bool ate = false;
+            b.eatF = 0.f;
+            b.mood = Evolved::MOOD_WANDER;
+            b.energy = 0.7f;
 
             if (m)
             {
-                field = m->fieldSmoothed.load();
-                env = m->envSmoothed.load();
-                pulse = m->pulseSmoothed.load();
-                low = m->lowSmoothed.load();
-                mid = m->midSmoothed.load();
-                high = m->highSmoothed.load();
-                visc = m->viscA.load();
-                spikeAmt = m->spikesA.load();
-                sens = m->sensA.load();
-                motion = m->motionA.load();
-                sizeK = m->sizeA.load();
-                audio = m->audioReactive;
-                bx = m->posXA.load();
-                by = m->posYA.load();
-                bvx = m->velXA.load();
-                bvy = m->velYA.load();
-                life = m->lifeActA.load();
+                Evolved::Pub &P = m->pub[slot];
+                b.bx = P.x.load();
+                b.by = P.y.load();
+                b.bvx = P.vx.load();
+                b.bvy = P.vy.load();
+                life = P.life.load();
+                attrX = P.ax.load();
+                attrY = P.ay.load();
+                attrK = P.ak.load();
+                b.eatF = P.eat.load();
+                b.mood = P.mood.load();
+                b.energy = P.energy.load();
+                b.age = P.age.load();
+                dyingK = P.dying.load();
                 audioAct = m->audioActA.load();
-                attrX = m->attrXA.load();
-                attrY = m->attrYA.load();
-                attrK = m->attrKA.load();
-                eatF = m->eatFlashA.load();
-                beatF = m->beatFlashA.load();
-                beatC = m->beatConfA.load();
-                mood = m->moodA.load();
-                trust = m->trustA.load();
-                energy = m->energyA.load();
-
-                const int hs = m->hitSeq.load();
-                if (hs != lastHitSeq)
-                {
-                    hit = true;
-                    onset = m->hitStr.load();
-                    lastHitSeq = hs;
-                }
-                const int ks = m->kickSeq.load();
-                if (ks != lastKickSeq)
-                {
-                    kick = true;
-                    lastKickSeq = ks;
-                }
-                const int es = m->eatSeq.load();
-                if (es != lastEatSeq)
+                const int es = P.eatSeq.load();
+                if (es != b.lastEatSeq)
                 {
                     ate = true;
-                    lastEatSeq = es;
+                    b.lastEatSeq = es;
                 }
             }
             else
             {
                 // library preview: a self-driven demo creature
-                bx = std::cos(t * 0.30f) * 150.f;
-                by = std::sin(t * 0.45f) * 25.f;
-                bvx = -std::sin(t * 0.30f) * 45.f;
-                bvy = std::cos(t * 0.45f) * 11.f;
-                attrX = bx + bvx;
-                attrY = by + bvy;
+                b.bx = std::cos(t * 0.30f) * 150.f;
+                b.by = std::sin(t * 0.45f) * 25.f;
+                b.bvx = -std::sin(t * 0.30f) * 45.f;
+                b.bvy = std::cos(t * 0.45f) * 11.f;
+                attrX = b.bx + b.bvx;
+                attrY = b.by + b.bvy;
+                b.age = 10.f;
             }
+
+            bool hit = S.hit;
+            bool kick = S.kick;
+            float onset = S.onset;
             if (ate)
             {
                 hit = true;
                 onset = std::max(onset, 0.55f);
             }
 
-            const float sizeScale = 0.72f + 0.55f * sizeK;
-            const float audioEnv = audio ? env * sens : 0.f;
-            const float lowA = audio ? low * sens : 0.f;
-            const float midA = audio ? mid * sens : 0.f;
-            const float highA = audio ? high * sens : 0.f;
+            // ---- birth growth (elastic overshoot) and death swell / fade ----
+            {
+                const float g = clampT(b.age / 3.2f, 0.f, 1.f);
+                const float gs = (g >= 1.f) ? 1.f : 1.f - std::exp(-6.f * g) * std::cos(12.f * g);
+                b.grow = 0.16f + 0.84f * gs;
+                float dy = 1.f;
+                if (dyingK > 0.f)
+                    dy = (1.f + 0.35f * smooth01(0.f, 0.35f, dyingK)) * (1.f - smooth01(0.45f, 1.f, dyingK));
+                b.scale = b.grow * dy;
+                b.dieK = dyingK;
+            }
+
+            const float sizeScale = (0.72f + 0.55f * S.sizeK) * b.indiv;
+            const float audioEnv = S.audio ? S.env * S.sens : 0.f;
+            const float lowA = S.audio ? S.low * S.sens : 0.f;
+            const float midA = S.audio ? S.mid * S.sens : 0.f;
+            const float highA = S.audio ? S.high * S.sens : 0.f;
             const float criticalField = 0.28f;
 
+            float field = S.field;
+            if (dyingK > 0.f)
+                field = std::max(field, 0.55f + 0.7f * dyingK); // overload: spikes flare up before the end
+            field = std::min(field, 1.3f);
+
             // ---- punch (transient energy) ----
-            punch *= std::exp(-dt * 6.f);
+            b.punch *= std::exp(-dt * 6.f);
             if (hit)
-                punch = std::min(punch + onset * 1.3f, 1.2f);
+                b.punch = std::min(b.punch + onset * 1.3f, 1.2f);
+            const float punch = b.punch;
 
             // ---- activity: sound OR the creature's own life keeps it blooming ----
-            const float actT = std::max(audioAct, life);
-            act += (actT - act) * (1.f - std::exp(-(actT > act ? 14.f : 2.f) * dt));
-            calmK = smooth01(0.15f, 0.85f, 1.f - act);
+            float actT = std::max(audioAct, life);
+            if (dyingK > 0.f)
+                actT = std::max(actT, std::min(1.f, 0.4f + dyingK));
+            b.act += (actT - b.act) * (1.f - std::exp(-(actT > b.act ? 14.f : 2.f) * dt));
+            const float act = b.act;
+            b.calmK = smooth01(0.15f, 0.85f, 1.f - act);
 
-            wt += dt * (0.7f + 0.8f * act + 1.5f * audioEnv + 1.0f * midA);
+            b.wt += dt * (0.7f + 0.8f * act + 1.5f * audioEnv + 1.0f * midA);
 
             // ---- 3D tumble (rolls along with the swimming direction) ----
-            const float spinMag = (0.18f + 0.8f * motion) * (0.35f + 0.65f * act) + 1.2f * lowA;
-            const V3 axis = norm3(v3(0.7f * std::sin(t * 0.29f + 0.5f),
-                                     0.8f + 0.5f * std::sin(t * 0.41f + 2.f),
-                                     0.6f * std::cos(t * 0.23f)));
-            const V3 omT = axis * spinMag + v3(-bvy * 0.012f, bvx * 0.012f, 0.f);
-            om = om + (omT - om) * (1.f - std::exp(-1.5f * dt));
+            const float tt = t + b.seed * 10.f;
+            const float spinMag = (0.18f + 0.8f * S.motion) * (0.35f + 0.65f * act) + 1.2f * lowA + 2.f * dyingK;
+            const V3 axis = norm3(v3(0.7f * std::sin(tt * 0.29f + 0.5f),
+                                     0.8f + 0.5f * std::sin(tt * 0.41f + 2.f),
+                                     0.6f * std::cos(tt * 0.23f)));
+            const V3 omT = axis * spinMag + v3(-b.bvy * 0.012f, b.bvx * 0.012f, 0.f);
+            b.om = b.om + (omT - b.om) * (1.f - std::exp(-1.5f * dt));
             if (kick || hit)
             {
-                const V3 rv = norm3(v3(hash1(t * 13.1f + 1.f) - 0.5f,
-                                       hash1(t * 7.7f + 3.f) - 0.5f,
-                                       hash1(t * 3.3f + 5.f) - 0.5f));
-                om = om + rv * (kick ? 3.f : (1.2f + 2.f * onset));
+                const V3 rv = norm3(v3(hash1(tt * 13.1f + 1.f) - 0.5f,
+                                       hash1(tt * 7.7f + 3.f) - 0.5f,
+                                       hash1(tt * 3.3f + 5.f) - 0.5f));
+                b.om = b.om + rv * (kick ? 3.f : (1.2f + 2.f * onset));
             }
-            spinVel = len3(om);
-            if (spinVel > 5.f)
+            b.spinVel = len3(b.om);
+            if (b.spinVel > 5.f)
             {
-                om = om * (5.f / spinVel);
-                spinVel = 5.f;
+                b.om = b.om * (5.f / b.spinVel);
+                b.spinVel = 5.f;
             }
-            rotateBy(om, dt);
+            rotateBody(b, b.om, dt);
+
+            // ---- elastic springs: they overshoot, so the body jiggles ----
+            {
+                const float speed = std::sqrt(b.bvx * b.bvx + b.bvy * b.bvy);
+                const float vsT = clampT(speed / 150.f, 0.f, 1.f) * 0.30f;
+                b.vsV += (150.f * (vsT - b.vsS) - 7.5f * b.vsV) * dt; // omega ~12 rad/s, damping ~0.3
+                b.vsS += b.vsV * dt;
+                b.brV += (110.f * (0.f - b.brS) - 5.0f * b.brV) * dt;
+                b.brS += b.brV * dt;
+                b.jelV += (130.f * (0.f - b.jelS) - 3.2f * b.jelV) * dt;
+                b.jelS += b.jelV * dt;
+
+                if (hit)
+                {
+                    b.brV += onset * 1.8f * (0.5f + 0.5f * hash1(tt * 4.1f));
+                    b.jelV += onset * 3.2f * (hash1(tt * 8.3f) > 0.5f ? 1.f : -1.f);
+                    const float a = hash1(tt * 9.7f + 1.f) * 2.f * (float)M_PI;
+                    b.ja = norm3(v3(std::cos(a), std::sin(a), 0.5f * (hash1(tt * 2.9f) - 0.5f)));
+                }
+                if (ate)
+                    b.brV += 3.2f;
+                if (S.beatC > 0.5f && S.beatF > 0.4f)
+                    b.brV += 0.5f * S.beatF * S.beatC;
+
+                b.vsS = clampT(b.vsS, -0.2f, 0.5f);
+                b.brS = clampT(b.brS, -0.35f, 0.45f);
+                b.jelS = clampT(b.jelS, -0.35f, 0.35f);
+                b.tail = clampT(b.vsS * 1.1f, 0.f, 0.4f);
+                b.velD = norm3(v3(b.bvx, b.bvy, 0.f));
+            }
 
             // ---- attractor (mouse / food / dance point): spikes lean toward it ----
             {
-                const float adx = attrX - bx, ady = attrY - by;
+                const float adx = attrX - b.bx, ady = attrY - b.by;
                 const float adist = std::sqrt(adx * adx + ady * ady);
                 const float ak = attrK * smooth01(6.f, 45.f, adist);
-                magLen = clampT(ak * 1.2f, 0.f, 1.2f);
+                b.magLen = clampT(ak * 1.2f, 0.f, 1.2f);
                 if (adist > 1.f)
-                    magA = std::atan2(ady, adx);
-                magD = norm3(v3(std::cos(magA) * 0.8f, std::sin(magA) * 0.8f, 0.6f));
+                    b.magA = std::atan2(ady, adx);
+                b.magD = norm3(v3(std::cos(b.magA) * 0.8f, std::sin(b.magA) * 0.8f, 0.6f));
             }
 
             // ---- body geometry ----
-            bodyBase = R * sizeScale * (0.26f + 0.09f * field * (0.4f + 0.6f * act) + 0.10f * lowA + 0.04f * audioEnv + 0.02f * pulse + 0.05f * punch + 0.025f * beatF * beatC + 0.04f * eatF) * (1.f + 0.20f * calmK + 0.03f * std::sin(wt * 1.7f));
-            wobAmt = 0.08f + 0.06f * field * act + 0.05f * audioEnv + 0.08f * midA;
-            ripAmt = 0.12f * midA + 0.10f * pulse + 0.06f * punch;
-            ell = 0.12f + 0.08f * act;
-            stretch = clampT(0.20f * magLen * (0.4f + field) * (0.35f + 0.65f * act), 0.f, 0.30f);
-            {
-                const float speed = std::sqrt(bvx * bvx + bvy * bvy);
-                vStr = clampT(speed / 180.f, 0.f, 1.f) * 0.20f;
-                velD = norm3(v3(bvx, bvy, 0.f));
-            }
+            b.bodyBase = R * sizeScale * (0.26f + 0.09f * field * (0.4f + 0.6f * act) + 0.10f * lowA + 0.04f * audioEnv + 0.02f * S.pulse + 0.05f * punch + 0.025f * S.beatF * S.beatC + 0.04f * b.eatF) * (1.f + 0.20f * b.calmK + 0.03f * std::sin(b.wt * 1.7f)) * b.scale;
+            if (dyingK < 0.01f)
+                b.fullR = clampT(b.bodyBase / std::max(b.scale, 0.3f), 8.f, 40.f);
+            b.wobAmt = 0.10f + 0.07f * field * act + 0.05f * audioEnv + 0.08f * midA;
+            b.ripAmt = 0.12f * midA + 0.10f * S.pulse + 0.06f * punch;
+            b.ell = 0.12f + 0.08f * act;
+            b.stretch = clampT(0.20f * b.magLen * (0.4f + field) * (0.35f + 0.65f * act), 0.f, 0.30f);
 
             // ---- soft-body slosh: the body trails behind its motion and wobbles ----
             const float cAmt = 0.45f + 0.55f * act;
-            const float stx = -bvx * 0.045f * cAmt + std::cos(wt * 0.7f) * R * 0.03f * cAmt;
-            const float sty = -bvy * 0.045f * cAmt + std::sin(wt * 0.9f) * R * 0.03f * cAmt;
+            const float stx = -b.bvx * 0.050f * cAmt + std::cos(b.wt * 0.7f) * R * 0.035f * cAmt;
+            const float sty = -b.bvy * 0.050f * cAmt + std::sin(b.wt * 0.9f) * R * 0.035f * cAmt;
             if (hit)
             {
-                slVX += (hash1(t * 5.1f) - 0.5f) * 30.f * (0.5f + onset);
-                slVY += (hash1(t * 6.3f) - 0.5f) * 30.f * (0.5f + onset);
+                b.slVX += (hash1(tt * 5.1f) - 0.5f) * 36.f * (0.5f + onset);
+                b.slVY += (hash1(tt * 6.3f) - 0.5f) * 36.f * (0.5f + onset);
             }
-            const float ck = 14.f, cd = 2.5f + visc * 4.f;
-            slVX += (ck * (stx - slX) - cd * slVX) * dt;
-            slVY += (ck * (sty - slY) - cd * slVY) * dt;
-            slX += slVX * dt;
-            slY += slVY * dt;
-            const float sMax = R * 0.22f;
-            slX = clampT(slX, -sMax, sMax);
-            slY = clampT(slY, -sMax, sMax);
-            offX = bx + slX;
-            offY = by + slY;
+            const float ck = 11.f, cd = 2.0f + S.visc * 3.5f; // softer and less damped = more elastic
+            b.slVX += (ck * (stx - b.slX) - cd * b.slVX) * dt;
+            b.slVY += (ck * (sty - b.slY) - cd * b.slVY) * dt;
+            b.slX += b.slVX * dt;
+            b.slY += b.slVY * dt;
+            const float sMax = R * 0.28f;
+            b.slX = clampT(b.slX, -sMax, sMax);
+            b.slY = clampT(b.slY, -sMax, sMax);
+            b.offX = b.bx + b.slX;
+            b.offY = b.by + b.slY;
 
             // ---- spikes ----
             for (int i = 0; i < N_SPIKES; ++i)
             {
-                Spike &s = spikes[i];
+                Spike &s = b.spikes[i];
 
-                const V3 wd = m3mul(Rm, s.d);
-                const float align = 0.5f + 0.5f * dot3(wd, magD);
+                const V3 wd = m3mul(b.Rm, s.d);
+                const float align = 0.5f + 0.5f * dot3(wd, b.magD);
                 const float gate = 0.25f + 0.75f * act;
-                const float localField = (field * (0.80f + 0.35f * align * magLen) + audioEnv * (0.45f + 0.70f * align) + highA * (0.15f + 0.55f * s.rnd) + pulse * 0.20f + punch * 0.30f + 0.15f * life) * gate;
+                const float localField = (field * (0.80f + 0.35f * align * b.magLen) + audioEnv * (0.45f + 0.70f * align) + highA * (0.15f + 0.55f * s.rnd) + S.pulse * 0.20f + punch * 0.30f + 0.15f * life) * gate;
 
                 const float threshold = (s.h > 0.05f) ? criticalField * 0.85f : criticalField;
 
@@ -1520,15 +2021,16 @@ namespace
                 if (localField > threshold)
                 {
                     const float drive = localField - threshold;
-                    const float clump = 0.65f + 0.35f * std::sin(s.d.x * 5.f + s.d.z * 3.f + wt * 0.8f);
-                    const float wave = 1.f + 0.28f * act * std::sin(wd.x * 3.f - wd.y * 2.f - wt * 2.4f);
-                    const float fizz = 1.f + 0.5f * highA * std::sin(wt * 14.f + s.phase * 7.f);
-                    target = std::sqrt(drive) * 2.0f * spikeAmt * (0.45f + 0.55f * s.rnd) * clump * wave * fizz * (1.f + 0.5f * punch) * (0.90f + 0.10f * std::sin(wt * 3.f + s.phase));
+                    const float clump = 0.65f + 0.35f * std::sin(s.d.x * 5.f + s.d.z * 3.f + b.wt * 0.8f);
+                    const float wave = 1.f + 0.28f * act * std::sin(wd.x * 3.f - wd.y * 2.f - b.wt * 2.4f);
+                    const float fizz = 1.f + 0.5f * highA * std::sin(b.wt * 14.f + s.phase * 7.f);
+                    target = std::sqrt(drive) * 2.0f * S.spikeAmt * (0.45f + 0.55f * s.rnd) * clump * wave * fizz * (1.f + 0.5f * punch) * (0.90f + 0.10f * std::sin(b.wt * 3.f + s.phase));
                     target = std::min(target, 1.2f);
                 }
 
-                const float k = 60.f * (1.1f - visc * 0.4f) * (1.f + 1.2f * audioEnv);
-                const float damp = (8.f + visc * 8.f) * (1.f + 0.6f * audioEnv);
+                // bouncier spikes: less damping than before
+                const float k = 60.f * (1.1f - S.visc * 0.4f) * (1.f + 1.2f * audioEnv);
+                const float damp = (6.f + S.visc * 7.f) * (1.f + 0.6f * audioEnv);
                 s.v += (k * (target - s.h) - damp * s.v) * dt;
                 s.h += s.v * dt;
                 if (s.h < 0.f)
@@ -1544,43 +2046,45 @@ namespace
             }
 
             // ---- satellite droplets: wide 3D orbits, reach toward the mouse ----
-            const float pull = std::max(smooth01(0.30f, 0.85f, field * (0.5f + 0.5f * act)), calmK);
-            const V3 off3 = v3(offX, offY, 0.f);
-            const float limDist = R * 0.9f * sizeScale;
-            V3 toMouse = v3(mxL - offX, myL - offY, 0.f);
+            const float pull = std::max(smooth01(0.30f, 0.85f, field * (0.5f + 0.5f * act)), b.calmK);
+            const V3 off3 = v3(b.offX, b.offY, 0.f);
+            const float limDist = R * 0.9f * sizeScale * b.scale;
+            const V3 toMouse = v3(mxL - b.offX, myL - b.offY, 0.f);
             const float tmLen = len3(toMouse);
             const V3 toMouseN = (tmLen > 1.f) ? norm3(toMouse) : v3(0.f, 0.f, 0.f);
             const float reach = std::min(tmLen, 70.f);
+            const float mSense = (b.mood == Evolved::MOOD_CURIOUS) ? mouseSense : mouseSense * 0.15f;
+            const float dropShow = smooth01(0.10f, 0.70f, b.scale);
 
             for (int i = 0; i < N_DROPS; ++i)
             {
-                Drop &d = drops[i];
+                Drop &d = b.drops[i];
 
                 if (kick || hit)
-                    d.dv += (kick ? 38.f : 22.f * (0.5f + onset)) * (0.4f + hash1(i * 1.3f + t));
+                    d.dv += (kick ? 38.f : 22.f * (0.5f + onset)) * (0.4f + hash1(i * 1.3f + tt));
 
-                float tgt = d.rest * sizeScale * (1.f - pull) + bodyBase * 0.45f * pull;
-                tgt += audioEnv * 3.f * std::sin(wt * 8.f + d.phase);
-                tgt += highA * 4.f * std::sin(wt * 17.f + d.phase * 2.f) * (1.f - pull);
-                tgt += 2.5f * (1.f - pull) * std::sin(wt * 1.3f + d.phase);
+                float tgt = d.rest * sizeScale * b.scale * (1.f - pull) + b.bodyBase * 0.45f * pull;
+                tgt += audioEnv * 3.f * std::sin(b.wt * 8.f + d.phase);
+                tgt += highA * 4.f * std::sin(b.wt * 17.f + d.phase * 2.f) * (1.f - pull);
+                tgt += 2.5f * (1.f - pull) * std::sin(b.wt * 1.3f + d.phase);
 
                 const float k = 26.f;
-                const float damp = 5.f + visc * 7.f;
+                const float damp = 4.f + S.visc * 7.f;
                 d.dv += (k * (tgt - d.dist) - damp * d.dv) * dt;
                 d.dist += d.dv * dt;
                 d.dist = clampT(d.dist, 0.f, limDist);
 
-                d.ang += ((d.w * 2.f + spinVel * (0.3f + 0.4f * d.phase / 6.2832f)) * (1.f - pull)) * dt;
+                d.ang += ((d.w * 2.f + b.spinVel * (0.3f + 0.4f * d.phase / 6.2832f)) * (1.f - pull)) * dt;
 
                 const float ca = std::cos(d.ang), sa = std::sin(d.ang);
                 const V3 local = d.e1 * (ca * d.dist) + d.e2 * (sa * d.dist);
-                V3 P = m3mul(Rm, local);
+                V3 P = m3mul(b.Rm, local);
                 P.x *= 1.45f; // the tank is wide: orbits stretch horizontally
-                P = P + off3 + magD * (field * magLen * act * R * 0.10f * (1.f - pull));
+                P = P + off3 + b.magD * (field * b.magLen * act * R * 0.10f * (1.f - pull));
 
                 // the cursor makes droplets reach out toward it
-                if (mouseSense > 0.02f)
-                    P = P + toMouseN * (reach * mouseSense * 0.45f * (0.3f + 0.7f * d.phase / 6.2832f) * (1.f - 0.5f * pull));
+                if (mSense > 0.02f)
+                    P = P + toMouseN * (reach * mSense * 0.45f * (0.3f + 0.7f * d.phase / 6.2832f) * (1.f - 0.5f * pull));
 
                 project(P, d.x, d.y, d.sc);
                 d.z = P.z;
@@ -1590,23 +2094,23 @@ namespace
                 d.x = clampT(d.x, -limX, limX);
                 d.y = clampT(d.y, -limY, limY);
 
-                d.vis = smooth01(0.85f * bodyBase, 1.15f * bodyBase, d.dist);
+                d.vis = smooth01(0.85f * b.bodyBase, 1.15f * b.bodyBase, d.dist) * dropShow;
             }
 
-            buildGeometry();
+            buildGeometry(b);
         }
 
-        // Builds the projected 3D scene for this frame.
-        void buildGeometry()
+        // Builds the projected 3D scene of one body for this frame.
+        void buildGeometry(Body &b)
         {
             const float R = EV_REF_R;
-            const V3 off3 = v3(offX, offY, 0.f);
+            const V3 off3 = v3(b.offX, b.offY, 0.f);
 
             for (int i = 0; i < GN; ++i)
             {
                 const V3 d = ldir[i];
-                const V3 wd = m3mul(Rm, d);
-                wpos[i] = wd * surfaceR(d, wd) + off3;
+                const V3 wd = m3mul(b.Rm, d);
+                b.wpos[i] = wd * surfaceR(b, d, wd) + off3;
             }
 
             for (int i = 0; i < LAT; ++i)
@@ -1618,16 +2122,16 @@ namespace
                     const int jm = i * LON + ((j + LON - 1) % LON);
                     const int ip = std::min(i + 1, (int)LAT - 1) * LON + j;
                     const int im = std::max(i - 1, 0) * LON + j;
-                    wnorm[id] = norm3(cross3(wpos[jp] - wpos[jm], wpos[ip] - wpos[im]));
+                    b.wnorm[id] = norm3(cross3(b.wpos[jp] - b.wpos[jm], b.wpos[ip] - b.wpos[im]));
                 }
             }
 
-            for (int b = 0; b < NB; ++b)
-                sil[b] = 0.f;
+            for (int k = 0; k < NB; ++k)
+                b.sil[k] = 0.f;
             for (int i = 0; i < GN; ++i)
             {
-                project(wpos[i], psx[i], psy[i], psc[i]);
-                const float dx = psx[i] - offX, dy = psy[i] - offY;
+                project(b.wpos[i], b.psx[i], b.psy[i], b.psc[i]);
+                const float dx = b.psx[i] - b.offX, dy = b.psy[i] - b.offY;
                 const float rad = std::sqrt(dx * dx + dy * dy);
                 float a = std::atan2(dy, dx);
                 if (a < 0.f)
@@ -1635,37 +2139,37 @@ namespace
                 int bin = (int)(a / (2.f * (float)M_PI) * NB);
                 if (bin >= NB)
                     bin = NB - 1;
-                if (rad > sil[bin])
-                    sil[bin] = rad;
+                if (rad > b.sil[bin])
+                    b.sil[bin] = rad;
             }
-            for (int b = 0; b < NB; ++b)
-                if (sil[b] <= 0.f)
-                    sil[b] = bodyBase;
-            // three smoothing passes give a clean, round outline at 256 bins
+            for (int k = 0; k < NB; ++k)
+                if (b.sil[k] <= 0.f)
+                    b.sil[k] = b.bodyBase;
+            // three smoothing passes give a clean, round outline
             float tmp[NB];
             for (int pass = 0; pass < 3; ++pass)
             {
-                for (int b = 0; b < NB; ++b)
-                    tmp[b] = 0.25f * sil[(b + NB - 1) % NB] + 0.5f * sil[b] + 0.25f * sil[(b + 1) % NB];
-                for (int b = 0; b < NB; ++b)
-                    sil[b] = tmp[b];
+                for (int k = 0; k < NB; ++k)
+                    tmp[k] = 0.25f * b.sil[(k + NB - 1) % NB] + 0.5f * b.sil[k] + 0.25f * b.sil[(k + 1) % NB];
+                for (int k = 0; k < NB; ++k)
+                    b.sil[k] = tmp[k];
             }
             const float silMax = EV_TANK_H * 0.46f;
-            for (int b = 0; b < NB; ++b)
-                sil[b] = std::min(sil[b], silMax);
+            for (int k = 0; k < NB; ++k)
+                b.sil[k] = std::min(b.sil[k], silMax);
 
             // ---- spikes ----
-            const float lean = magLen * 0.25f * act;
+            const float lean = b.magLen * 0.25f * b.act;
             const float limX = EV_TANK_W * 0.5f - 3.f;
             const float limY = EV_TANK_H * 0.5f - 3.f;
             for (int i = 0; i < N_SPIKES; ++i)
             {
-                Spike &s = spikes[i];
-                const V3 wd = m3mul(Rm, s.d);
-                const float rb = surfaceR(s.d, wd) - 1.2f;
+                Spike &s = b.spikes[i];
+                const V3 wd = m3mul(b.Rm, s.d);
+                const float rb = surfaceR(b, s.d, wd) - 1.2f;
                 const V3 base = wd * rb + off3;
-                const V3 nrm = norm3(wd + magD * lean + cross3(om, wd) * 0.10f);
-                const float hpx = s.h * R * 0.20f;
+                const V3 nrm = norm3(wd + b.magD * lean + cross3(b.om, wd) * 0.10f);
+                const float hpx = s.h * R * 0.20f * b.scale;
 
                 s.vis = hpx > 0.6f;
                 if (!s.vis)
@@ -1738,12 +2242,78 @@ namespace
             mouseSense += (tgt - mouseSense) * (1.f - std::exp(-6.f * dt));
         }
 
+        // Creates bodies for new lifeforms, starts death bursts for the ones
+        // that left, and advances all bodies.
+        void syncAndStep(float dt, bool paused)
+        {
+            readShared();
+
+            if (!module)
+            {
+                // library preview: one demo creature
+                Body &b0 = bodies[0];
+                if (!b0.shown)
+                {
+                    initBody(b0, 0, 1);
+                    stepBody(b0, 0, 1.f / 60.f);
+                }
+            }
+            else
+            {
+                for (int s = 0; s < EV_SLOTS; ++s)
+                {
+                    Body &b = bodies[s];
+                    Evolved::Pub &P = module->pub[s];
+                    const int act = P.active.load();
+                    const int gen = P.gen.load();
+                    if (act)
+                    {
+                        if (!b.shown || b.gen != gen)
+                        {
+                            initBody(b, s, gen);
+                            const int par = P.parent.load();
+                            if (par >= 0 && par < EV_SLOTS && par != s && P.age.load() < 1.f)
+                            {
+                                b.parent = par;
+                                b.bx = P.x.load();
+                                b.by = P.y.load();
+                                spawnBurst(1, b.bx, b.by, 12.f, b.hue, b.seed);
+                                // the parent recoils elastically
+                                Body &pb = bodies[par];
+                                if (pb.shown)
+                                {
+                                    const float dx = b.bx - pb.offX, dy = b.by - pb.offY;
+                                    pb.brV -= 3.5f;
+                                    pb.jelV += 4.5f;
+                                    pb.ja = norm3(v3(dx, dy, 0.f));
+                                }
+                            }
+                            stepBody(b, s, 1.f / 60.f); // build geometry right away
+                        }
+                    }
+                    else if (b.shown)
+                    {
+                        // the lifeform is gone: huge burst where it was
+                        spawnBurst(0, b.offX, b.offY, b.fullR, b.hue, b.seed);
+                        b.shown = false;
+                    }
+                }
+            }
+
+            if (!paused)
+                for (int s = 0; s < EV_SLOTS; ++s)
+                    if (bodies[s].shown)
+                        stepBody(bodies[s], s, dt);
+        }
+
         // ----- Drawing (flat fills only) -----
 
         // White perforated bezel, groove and glass of the rectangular tank.
         void drawTank(NVGcontext *vg)
         {
             const float W = EV_DISP_W, H = EV_AREA_H, pad = EV_TANK_PAD;
+            const int bi = module ? clampT(module->bgIndex, 0, 15) : 0;
+            const EvSwatch &bg = EV_PALETTE[bi];
 
             nvgBeginPath(vg);
             nvgRoundedRect(vg, 0.f, 0.f, W, H, 8.f);
@@ -1775,10 +2345,10 @@ namespace
             nvgStrokeColor(vg, nvgRGBA(0, 0, 0, 70));
             nvgStroke(vg);
 
-            // glass
+            // glass (background colour from the palette)
             nvgBeginPath(vg);
             nvgRoundedRect(vg, pad, pad, EV_TANK_W, EV_TANK_H, 4.f);
-            nvgFillColor(vg, nvgRGB(0xea, 0xee, 0xf4));
+            nvgFillColor(vg, nvgRGB(bg.r, bg.g, bg.b));
             nvgFill(vg);
 
             // tank floor band and a soft vertical reflection
@@ -1786,21 +2356,29 @@ namespace
             nvgRect(vg, pad, pad + EV_TANK_H * 0.88f, EV_TANK_W, EV_TANK_H * 0.12f);
             nvgFillColor(vg, nvgRGBA(40, 52, 76, 16));
             nvgFill(vg);
-            nvgBeginPath(vg);
-            nvgRect(vg, pad + EV_TANK_W * 0.07f, pad + 4.f, 5.f, EV_TANK_H - 8.f);
-            nvgFillColor(vg, nvgRGBA(255, 255, 255, 60));
-            nvgFill(vg);
+            //nvgBeginPath(vg);
+            //nvgRect(vg, pad + EV_TANK_W * 0.07f, pad + 4.f, 5.f, EV_TANK_H - 8.f);
+            //nvgFillColor(vg, nvgRGBA(255, 255, 255, 60));
+            //nvgFill(vg);
+        }
+
+        // True when the chosen background is dark (cursor ripples turn white).
+        bool darkBackground() const
+        {
+            const int bi = module ? clampT(module->bgIndex, 0, 15) : 0;
+            const EvSwatch &bg = EV_PALETTE[bi];
+            return (0.299f * bg.r + 0.587f * bg.g + 0.114f * bg.b) < 110.f;
         }
 
         // Contact shadow on the tank floor; it shrinks and fades when the
         // creature swims higher.
-        void drawShadow(NVGcontext *vg, float cx, float cy)
+        void drawShadow(NVGcontext *vg, float cx, float cy, const Body &b)
         {
             const float floorY = cy + EV_TANK_H * 0.5f - 10.f;
-            const float h = floorY - (cy + offY);
-            const float k = clampT(1.f - h / 150.f, 0.3f, 1.f);
+            const float h = floorY - (cy + b.offY);
+            const float k = clampT(1.f - h / 150.f, 0.3f, 1.f) * clampT(b.scale, 0.f, 1.f);
             nvgBeginPath(vg);
-            nvgEllipse(vg, cx + offX, floorY, bodyBase * 1.3f * k + 3.f, bodyBase * 0.30f * k + 1.5f);
+            nvgEllipse(vg, cx + b.offX, floorY, b.bodyBase * 1.3f * k + 3.f, b.bodyBase * 0.30f * k + 1.5f);
             nvgFillColor(vg, nvgRGBA(40, 52, 76, (int)(46.f * k)));
             nvgFill(vg);
         }
@@ -1841,6 +2419,8 @@ namespace
             if (mouseSense < 0.03f || !mouseInTank)
                 return;
             const float x = cx + mxL, y = cy + myL;
+            const bool dk = darkBackground();
+            const int cr = dk ? 220 : 60, cg = dk ? 230 : 110, cb = dk ? 255 : 180;
             for (int k = 0; k < 3; ++k)
             {
                 float ph = t * 0.9f + (float)k / 3.f;
@@ -1848,24 +2428,24 @@ namespace
                 nvgBeginPath(vg);
                 nvgCircle(vg, x, y, 3.f + 16.f * ph);
                 nvgStrokeWidth(vg, 1.f);
-                nvgStrokeColor(vg, nvgRGBA(60, 110, 180, (int)((1.f - ph) * 70.f * mouseSense)));
+                nvgStrokeColor(vg, nvgRGBA(cr, cg, cb, (int)((1.f - ph) * 70.f * mouseSense)));
                 nvgStroke(vg);
             }
             nvgBeginPath(vg);
             nvgCircle(vg, x, y, 1.6f);
-            nvgFillColor(vg, nvgRGBA(60, 110, 180, (int)(120.f * mouseSense)));
+            nvgFillColor(vg, nvgRGBA(cr, cg, cb, (int)(120.f * mouseSense)));
             nvgFill(vg);
         }
 
-        void silhouettePath(NVGcontext *vg, float bcx, float bcy)
+        void silhouettePath(NVGcontext *vg, const Body &b, float bcx, float bcy)
         {
             nvgBeginPath(vg);
-            for (int b = 0; b < NB; ++b)
+            for (int k = 0; k < NB; ++k)
             {
-                const float a = 2.f * (float)M_PI * (float)b / (float)NB;
-                const float x = bcx + std::cos(a) * sil[b];
-                const float y = bcy + std::sin(a) * sil[b];
-                if (b == 0)
+                const float a = 2.f * (float)M_PI * (float)k / (float)NB;
+                const float x = bcx + std::cos(a) * b.sil[k];
+                const float y = bcy + std::sin(a) * b.sil[k];
+                if (k == 0)
                     nvgMoveTo(vg, x, y);
                 else
                     nvgLineTo(vg, x, y);
@@ -1873,30 +2453,63 @@ namespace
             nvgClosePath(vg);
         }
 
-        // Black silhouette with a cool rim plus normal-based specular highlights.
-        void drawBody(NVGcontext *vg, float cx, float cy, float glossIn)
+        // The elastic neck joining a newborn to its parent. It thins out and
+        // snaps as the two drift apart.
+        void drawBridge(NVGcontext *vg, float cx, float cy, const Body &c, const Body &p)
         {
-            const float gloss = glossIn;
-            const float bcx = cx + offX, bcy = cy + offY;
+            const float pr = p.bodyBase, br = c.bodyBase;
+            const float x1 = cx + p.offX, y1 = cy + p.offY;
+            const float x2 = cx + c.offX, y2 = cy + c.offY;
+            float dx = x2 - x1, dy = y2 - y1;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            if (d < 1.f)
+                return;
+            const float tAge = clampT(c.age / 1.5f, 0.f, 1.f);
+            const float tDist = clampT((d - (pr + br) * 0.4f) / ((pr + br) * 1.0f), 0.f, 1.f);
+            const float k = (1.f - tAge) * (1.f - tDist);
+            if (k < 0.02f)
+                return;
+            const float neck = std::min(pr, br) * 0.9f * std::pow(k, 0.8f);
+            const float ux = dx / d, uy = dy / d;
+            const float qx = -uy, qy = ux;
+            const float mx = 0.5f * (x1 + x2), my = 0.5f * (y1 + y2);
+            const float cp = 2.f * neck - 0.415f * (pr + br);
 
-            silhouettePath(vg, bcx, bcy);
+            nvgBeginPath(vg);
+            nvgMoveTo(vg, x1 + ux * pr * 0.55f + qx * pr * 0.83f, y1 + uy * pr * 0.55f + qy * pr * 0.83f);
+            nvgQuadTo(vg, mx + qx * cp, my + qy * cp, x2 - ux * br * 0.55f + qx * br * 0.83f, y2 - uy * br * 0.55f + qy * br * 0.83f);
+            nvgLineTo(vg, x2 - ux * br * 0.55f - qx * br * 0.83f, y2 - uy * br * 0.55f - qy * br * 0.83f);
+            nvgQuadTo(vg, mx - qx * cp, my - qy * cp, x1 + ux * pr * 0.55f - qx * pr * 0.83f, y1 + uy * pr * 0.55f - qy * pr * 0.83f);
+            nvgClosePath(vg);
             nvgFillColor(vg, nvgRGB(0x0a, 0x0d, 0x13));
             nvgFill(vg);
-            silhouettePath(vg, bcx, bcy);
+        }
+
+        // Black silhouette with a cool rim plus normal-based specular highlights.
+        void drawBody(NVGcontext *vg, float cx, float cy, float glossIn, const Body &b)
+        {
+            const float gloss0 = glossIn;
+            const float bcx = cx + b.offX, bcy = cy + b.offY;
+            const bool dk = darkBackground();
+
+            silhouettePath(vg, b, bcx, bcy);
+            nvgFillColor(vg, nvgRGB(0x0a, 0x0d, 0x13));
+            nvgFill(vg);
+            silhouettePath(vg, b, bcx, bcy);
             nvgStrokeWidth(vg, 1.f);
-            nvgStrokeColor(vg, nvgRGBA(130, 180, 255, (int)(90.f * gloss)));
+            nvgStrokeColor(vg, nvgRGBA(130, 180, 255, (int)((dk ? 170.f : 90.f) * gloss0)));
             nvgStroke(vg);
 
             for (int i = 0; i < GN; ++i)
             {
-                const V3 &N = wnorm[i];
+                const V3 &N = b.wnorm[i];
                 if (N.z < 0.25f)
                     continue;
-                // dots are smaller on the denser grid; alpha is weighted by
-                // latitude so the poles don't glow brighter than the equator
-                const float sc = psc[i] * 0.38f;
+                // alpha is weighted by latitude so the poles don't glow
+                // brighter than the equator
+                const float sc = b.psc[i] * 0.42f;
                 const float gloss = glossIn * lw[i];
-                const float px = cx + psx[i], py = cy + psy[i];
+                const float px = cx + b.psx[i], py = cy + b.psy[i];
 
                 const float dL = dot3(N, Lv);
                 if (dL > 0.55f)
@@ -1935,13 +2548,13 @@ namespace
         }
 
         // Spikes for the back (front=false) or front (front=true) of the body.
-        void drawSpikes(NVGcontext *vg, float cx, float cy, float gloss, bool front)
+        void drawSpikes(NVGcontext *vg, float cx, float cy, float gloss, bool front, const Body &b)
         {
             // Pass 1: dark silhouettes
             nvgBeginPath(vg);
             for (int i = 0; i < N_SPIKES; ++i)
             {
-                const Spike &s = spikes[i];
+                const Spike &s = b.spikes[i];
                 if (!s.vis || s.front != front)
                     continue;
 
@@ -1972,7 +2585,7 @@ namespace
             nvgBeginPath(vg);
             for (int i = 0; i < N_SPIKES; ++i)
             {
-                const Spike &s = spikes[i];
+                const Spike &s = b.spikes[i];
                 if (!s.vis || s.front != front)
                     continue;
 
@@ -1994,7 +2607,7 @@ namespace
             // Pass 3: sparkling tips
             for (int i = 0; i < N_SPIKES; ++i)
             {
-                const Spike &s = spikes[i];
+                const Spike &s = b.spikes[i];
                 if (!s.vis || s.front != front || s.spec < 0.12f)
                     continue;
                 nvgBeginPath(vg);
@@ -2005,11 +2618,11 @@ namespace
         }
 
         // Orbiting droplets for the back or front of the body.
-        void drawDrops(NVGcontext *vg, float cx, float cy, float gloss, bool front)
+        void drawDrops(NVGcontext *vg, float cx, float cy, float gloss, bool front, const Body &b)
         {
             for (int i = 0; i < N_DROPS; ++i)
             {
-                const Drop &d = drops[i];
+                const Drop &d = b.drops[i];
                 if ((d.z >= 0.f) != front)
                     continue;
                 if (d.vis < 0.02f)
@@ -2033,89 +2646,191 @@ namespace
             }
         }
 
-        // Purple bioluminescence, drawn on Rack's light layer so it stays
-        // bright when the room is dimmed: halo, glowing rim, spike lines and
-        // tips, droplets and food pellets.
+        // Death and birth effects, normal composite so they are visible on
+        // any background even with the glow off.
+        void drawBurstsFlat(NVGcontext *vg, float cx, float cy)
+        {
+            for (int bi = 0; bi < 8; ++bi)
+            {
+                const Burst &u = bursts[bi];
+                if (!u.on)
+                    continue;
+                const Rgb hc = EV_HUES[u.hue];
+                const Rgb lc = mixW(hc, 0.5f);
+                const float ph = clampT(u.age / u.life, 0.f, 1.f);
+                const float x = cx + u.x, y = cy + u.y;
+
+                if (u.kind == 0)
+                {
+                    // central flash
+                    const float flash = std::exp(-u.age * 7.f);
+                    if (flash > 0.02f)
+                    {
+                        const float rad = u.r * 3.5f + 40.f;
+                        const NVGpaint fp = nvgRadialGradient(vg, x, y, 0.f, rad,
+                                                              nvgRGBA(hc.r, hc.g, hc.b, (int)(190.f * flash)), nvgRGBA(hc.r, hc.g, hc.b, 0));
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, x, y, rad);
+                        nvgFillPaint(vg, fp);
+                        nvgFill(vg);
+                    }
+                    // shock rings
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float p2 = clampT(ph * 1.25f - 0.12f * (float)k, 0.f, 1.f);
+                        if (p2 <= 0.f || p2 >= 1.f)
+                            continue;
+                        const float rad = u.r * 0.8f + (40.f + 45.f * (float)k) * (1.f - std::exp(-3.5f * p2));
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, x, y, rad);
+                        nvgStrokeWidth(vg, 2.6f - 1.4f * p2);
+                        nvgStrokeColor(vg, nvgRGBA(hc.r, hc.g, hc.b, (int)((1.f - p2) * (1.f - p2) * 170.f)));
+                        nvgStroke(vg);
+                    }
+                    // sparks
+                    for (int k = 0; k < 26; ++k)
+                    {
+                        const float a = hash1((float)k * 3.1f + u.seed * 7.f) * 2.f * (float)M_PI;
+                        const float sp = 50.f + 130.f * hash1((float)k * 5.3f + u.seed * 3.f);
+                        const float dist = sp * (1.f - std::exp(-2.6f * u.age)) / 2.6f;
+                        const float px = x + std::cos(a) * dist;
+                        const float py = y + std::sin(a) * dist + 38.f * u.age * u.age;
+                        const float rr = (2.0f + 1.6f * hash1((float)k * 1.7f)) * (1.f - ph);
+                        if (rr < 0.2f)
+                            continue;
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, px, py, rr);
+                        nvgFillColor(vg, nvgRGBA(lc.r, lc.g, lc.b, (int)((1.f - ph) * 230.f)));
+                        nvgFill(vg);
+                    }
+                }
+                else
+                {
+                    // birth: a ring and a spray of dark ferrofluid droplets
+                    const float e = 1.f - std::exp(-4.f * u.age);
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, x, y, 6.f + 34.f * e);
+                    nvgStrokeWidth(vg, 2.f * (1.f - ph) + 0.5f);
+                    nvgStrokeColor(vg, nvgRGBA(hc.r, hc.g, hc.b, (int)((1.f - ph) * 140.f)));
+                    nvgStroke(vg);
+                    for (int k = 0; k < 10; ++k)
+                    {
+                        const float a = hash1((float)k * 2.3f + u.seed * 5.f) * 2.f * (float)M_PI;
+                        const float sp = 30.f + 50.f * hash1((float)k * 4.1f + u.seed);
+                        const float dist = sp * e / 4.f * 2.f;
+                        const float px = x + std::cos(a) * dist;
+                        const float py = y + std::sin(a) * dist + 14.f * u.age * u.age;
+                        const float rr = (1.2f + 1.8f * hash1((float)k * 6.1f)) * (1.f - ph * 0.8f);
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, px, py, rr);
+                        nvgFillColor(vg, nvgRGBA(10, 13, 19, (int)((1.f - ph * 0.6f) * 255.f)));
+                        nvgFill(vg);
+                        if (rr > 1.3f)
+                        {
+                            nvgBeginPath(vg);
+                            nvgCircle(vg, px - rr * 0.32f, py - rr * 0.38f, rr * 0.24f);
+                            nvgFillColor(vg, nvgRGBA(255, 255, 255, 200));
+                            nvgFill(vg);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Purple (or magenta / blue) bioluminescence, drawn on Rack's light
+        // layer so it stays bright when the room is dimmed: halo, glowing
+        // rim, spike lines and tips, droplets, food pellets, and the huge
+        // death / birth bursts.
         void drawGlow(NVGcontext *vg)
         {
-            if (glowK < 0.01f)
+            const bool glowOn = module ? module->glowEnabled : true;
+            if (!glowOn)
                 return;
             auto A = [](float v)
             { return (int)clampT(v, 0.f, 255.f); };
 
             const float cx = EV_DISP_W * 0.5f, cy = EV_AREA_H * 0.5f;
-            const float k = clampT(glowK * (0.75f + 0.25f * act + 0.3f * punch), 0.f, 1.2f);
-            const float bcx = cx + offX, bcy = cy + offY;
 
             nvgSave(vg);
             nvgScissor(vg, EV_TANK_PAD, EV_TANK_PAD, EV_TANK_W, EV_TANK_H);
             nvgGlobalCompositeOperation(vg, NVG_LIGHTER);
 
-            // soft halo around the body
-            const float reach = bodyBase * (1.8f + 1.8f * k) + 14.f * act;
-            const NVGpaint halo = nvgRadialGradient(vg, bcx, bcy, bodyBase * 0.6f, reach,
-                                                    nvgRGBA(150, 60, 255, A(150.f * k)), nvgRGBA(150, 60, 255, 0));
-            nvgBeginPath(vg);
-            nvgCircle(vg, bcx, bcy, reach);
-            nvgFillPaint(vg, halo);
-            nvgFill(vg);
-
-            // glowing rim (wide soft stroke + thin bright stroke)
-            silhouettePath(vg, bcx, bcy);
-            nvgStrokeWidth(vg, 5.f);
-            nvgStrokeColor(vg, nvgRGBA(140, 60, 255, A(60.f * k)));
-            nvgStroke(vg);
-            silhouettePath(vg, bcx, bcy);
-            nvgStrokeWidth(vg, 1.4f);
-            nvgStrokeColor(vg, nvgRGBA(190, 120, 255, A(210.f * k)));
-            nvgStroke(vg);
-
-            // spikes glow along their length and sparkle at the tips
-            nvgBeginPath(vg);
-            for (int i = 0; i < N_SPIKES; ++i)
+            for (int s = 0; s < EV_SLOTS; ++s)
             {
-                const Spike &s = spikes[i];
-                if (!s.vis)
+                const Body &b = bodies[s];
+                if (!b.shown || glowK < 0.01f)
                     continue;
-                nvgMoveTo(vg, cx + s.bx, cy + s.by);
-                nvgLineTo(vg, cx + s.tx, cy + s.ty);
-            }
-            nvgStrokeWidth(vg, 1.f);
-            nvgLineCap(vg, NVG_ROUND);
-            nvgStrokeColor(vg, nvgRGBA(170, 90, 255, A(150.f * k)));
-            nvgStroke(vg);
+                const Rgb hc = EV_HUES[b.hue];
+                const Rgb c1 = mixW(hc, 0.35f), c2 = mixW(hc, 0.2f), c3 = mixW(hc, 0.65f), c4 = mixW(hc, 0.45f);
+                const float k = clampT(glowK * (0.75f + 0.25f * b.act + 0.3f * b.punch) * (1.f + 1.5f * b.dieK), 0.f, 2.2f);
+                const float bcx = cx + b.offX, bcy = cy + b.offY;
 
-            nvgBeginPath(vg);
-            for (int i = 0; i < N_SPIKES; ++i)
-            {
-                const Spike &s = spikes[i];
-                if (!s.vis)
-                    continue;
-                nvgCircle(vg, cx + s.tx, cy + s.ty, 1.3f);
-            }
-            nvgFillColor(vg, nvgRGBA(225, 175, 255, A(190.f * k)));
-            nvgFill(vg);
-
-            // droplets
-            for (int i = 0; i < N_DROPS; ++i)
-            {
-                const Drop &d = drops[i];
-                if (d.vis < 0.02f)
-                    continue;
-                const float rr = d.r * d.sc * std::sqrt(d.vis);
+                // soft halo around the body
+                const float reach = b.bodyBase * (1.8f + 1.8f * k) + 14.f * b.act;
+                const NVGpaint halo = nvgRadialGradient(vg, bcx, bcy, b.bodyBase * 0.6f, reach,
+                                                        nvgRGBA(hc.r, hc.g, hc.b, A(150.f * k)), nvgRGBA(hc.r, hc.g, hc.b, 0));
                 nvgBeginPath(vg);
-                nvgCircle(vg, cx + d.x, cy + d.y, rr * 2.4f + 1.f);
-                nvgFillColor(vg, nvgRGBA(150, 60, 255, A(55.f * k * d.vis)));
+                nvgCircle(vg, bcx, bcy, reach);
+                nvgFillPaint(vg, halo);
                 nvgFill(vg);
-                nvgBeginPath(vg);
-                nvgCircle(vg, cx + d.x, cy + d.y, rr + 0.4f);
-                nvgStrokeWidth(vg, 1.f);
-                nvgStrokeColor(vg, nvgRGBA(200, 140, 255, A(180.f * k * d.vis)));
+
+                // glowing rim (wide soft stroke + thin bright stroke)
+                silhouettePath(vg, b, bcx, bcy);
+                nvgStrokeWidth(vg, 5.f);
+                nvgStrokeColor(vg, nvgRGBA(hc.r, hc.g, hc.b, A(60.f * k)));
                 nvgStroke(vg);
+                silhouettePath(vg, b, bcx, bcy);
+                nvgStrokeWidth(vg, 1.4f);
+                nvgStrokeColor(vg, nvgRGBA(c1.r, c1.g, c1.b, A(210.f * k)));
+                nvgStroke(vg);
+
+                // spikes glow along their length and sparkle at the tips
+                nvgBeginPath(vg);
+                for (int i = 0; i < N_SPIKES; ++i)
+                {
+                    const Spike &sp = b.spikes[i];
+                    if (!sp.vis)
+                        continue;
+                    nvgMoveTo(vg, cx + sp.bx, cy + sp.by);
+                    nvgLineTo(vg, cx + sp.tx, cy + sp.ty);
+                }
+                nvgStrokeWidth(vg, 1.f);
+                nvgLineCap(vg, NVG_ROUND);
+                nvgStrokeColor(vg, nvgRGBA(c2.r, c2.g, c2.b, A(150.f * k)));
+                nvgStroke(vg);
+
+                nvgBeginPath(vg);
+                for (int i = 0; i < N_SPIKES; ++i)
+                {
+                    const Spike &sp = b.spikes[i];
+                    if (!sp.vis)
+                        continue;
+                    nvgCircle(vg, cx + sp.tx, cy + sp.ty, 1.3f);
+                }
+                nvgFillColor(vg, nvgRGBA(c3.r, c3.g, c3.b, A(190.f * k)));
+                nvgFill(vg);
+
+                // droplets
+                for (int i = 0; i < N_DROPS; ++i)
+                {
+                    const Drop &d = b.drops[i];
+                    if (d.vis < 0.02f)
+                        continue;
+                    const float rr = d.r * d.sc * std::sqrt(d.vis);
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, cx + d.x, cy + d.y, rr * 2.4f + 1.f);
+                    nvgFillColor(vg, nvgRGBA(hc.r, hc.g, hc.b, A(55.f * k * d.vis)));
+                    nvgFill(vg);
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, cx + d.x, cy + d.y, rr + 0.4f);
+                    nvgStrokeWidth(vg, 1.f);
+                    nvgStrokeColor(vg, nvgRGBA(c4.r, c4.g, c4.b, A(180.f * k * d.vis)));
+                    nvgStroke(vg);
+                }
             }
 
             // food pellets glow cyan in the dark
-            if (module)
+            if (module && glowK >= 0.01f)
             {
                 for (int i = 0; i < EV_FOODS; ++i)
                 {
@@ -2126,12 +2841,88 @@ namespace
                     const float y = cy + module->foodYA[i].load();
                     nvgBeginPath(vg);
                     nvgCircle(vg, x, y, 9.f * show);
-                    nvgFillColor(vg, nvgRGBA(60, 200, 220, A(70.f * k * show)));
+                    nvgFillColor(vg, nvgRGBA(60, 200, 220, A(70.f * glowK * show)));
                     nvgFill(vg);
                     nvgBeginPath(vg);
                     nvgCircle(vg, x, y, 2.4f * show);
-                    nvgFillColor(vg, nvgRGBA(170, 245, 255, A(220.f * k * show)));
+                    nvgFillColor(vg, nvgRGBA(170, 245, 255, A(220.f * glowK * show)));
                     nvgFill(vg);
+                }
+            }
+
+            // death and birth bursts: always bright, regardless of room light
+            for (int bi = 0; bi < 8; ++bi)
+            {
+                const Burst &u = bursts[bi];
+                if (!u.on)
+                    continue;
+                const Rgb hc = EV_HUES[u.hue];
+                const Rgb lc = mixW(hc, 0.55f);
+                const float ph = clampT(u.age / u.life, 0.f, 1.f);
+                const float x = cx + u.x, y = cy + u.y;
+
+                if (u.kind == 0)
+                {
+                    const float inten = std::pow(1.f - ph, 1.4f);
+                    const float ease = 1.f - std::exp(-4.f * u.age);
+                    const float rad = u.r * 2.5f + 170.f * ease;
+                    const NVGpaint g = nvgRadialGradient(vg, x, y, 0.f, rad,
+                                                         nvgRGBA(lc.r, lc.g, lc.b, A(235.f * inten)), nvgRGBA(hc.r, hc.g, hc.b, 0));
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, x, y, rad);
+                    nvgFillPaint(vg, g);
+                    nvgFill(vg);
+
+                    // white-hot core at the very beginning
+                    const float core = std::exp(-u.age * 6.f);
+                    if (core > 0.02f)
+                    {
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, x, y, u.r * 1.6f + 10.f);
+                        nvgFillColor(vg, nvgRGBA(255, 255, 255, A(230.f * core)));
+                        nvgFill(vg);
+                    }
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        const float p2 = clampT(ph * 1.25f - 0.12f * (float)k, 0.f, 1.f);
+                        if (p2 <= 0.f || p2 >= 1.f)
+                            continue;
+                        const float rr = u.r * 0.8f + (40.f + 45.f * (float)k) * (1.f - std::exp(-3.5f * p2));
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, x, y, rr);
+                        nvgStrokeWidth(vg, 4.f * (1.f - p2) + 1.f);
+                        nvgStrokeColor(vg, nvgRGBA(lc.r, lc.g, lc.b, A((1.f - p2) * 210.f)));
+                        nvgStroke(vg);
+                    }
+                    for (int k = 0; k < 26; ++k)
+                    {
+                        const float a = hash1((float)k * 3.1f + u.seed * 7.f) * 2.f * (float)M_PI;
+                        const float sp = 50.f + 130.f * hash1((float)k * 5.3f + u.seed * 3.f);
+                        const float dist = sp * (1.f - std::exp(-2.6f * u.age)) / 2.6f;
+                        const float px = x + std::cos(a) * dist;
+                        const float py = y + std::sin(a) * dist + 38.f * u.age * u.age;
+                        nvgBeginPath(vg);
+                        nvgCircle(vg, px, py, 3.2f * (1.f - ph) + 0.5f);
+                        nvgFillColor(vg, nvgRGBA(lc.r, lc.g, lc.b, A((1.f - ph) * 200.f)));
+                        nvgFill(vg);
+                    }
+                }
+                else
+                {
+                    const float inten = 1.f - ph;
+                    const float e = 1.f - std::exp(-4.f * u.age);
+                    const float rad = 26.f + 50.f * e;
+                    const NVGpaint g = nvgRadialGradient(vg, x, y, 0.f, rad,
+                                                         nvgRGBA(hc.r, hc.g, hc.b, A(150.f * inten * inten)), nvgRGBA(hc.r, hc.g, hc.b, 0));
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, x, y, rad);
+                    nvgFillPaint(vg, g);
+                    nvgFill(vg);
+                    nvgBeginPath(vg);
+                    nvgCircle(vg, x, y, 6.f + 34.f * e);
+                    nvgStrokeWidth(vg, 2.f * inten + 0.5f);
+                    nvgStrokeColor(vg, nvgRGBA(lc.r, lc.g, lc.b, A(190.f * inten)));
+                    nvgStroke(vg);
                 }
             }
 
@@ -2156,8 +2947,12 @@ namespace
                 dt = clampT((float)(now - lastTime), 0.001f, 0.05f);
             lastTime = now;
 
-            // room brightness below 60% -> purple glow, stronger the darker it gets
-            const float glowTarget = smooth01(0.6f, 0.f, settings::rackBrightness);
+            const bool paused = module && module->paused;
+            const bool glowOn = module ? module->glowEnabled : true;
+
+            // room brightness below 60% -> glow, stronger the darker it gets;
+            // with the GLOW button on there is always at least a little glow
+            const float glowTarget = glowOn ? std::max(smooth01(0.6f, 0.f, settings::rackBrightness), 0.35f) : 0.f;
             glowK += (glowTarget - glowK) * (1.f - std::exp(-4.f * dt));
 
             if (module)
@@ -2166,15 +2961,29 @@ namespace
                 if (rs != lastResetSeq)
                 {
                     lastResetSeq = rs;
-                    resetLife();
+                    // RESET: forget all bodies silently, the module restarts with one lifeform
+                    for (int s = 0; s < EV_SLOTS; ++s)
+                        bodies[s].shown = false;
+                    for (int k = 0; k < 8; ++k)
+                        bursts[k].on = false;
                 }
             }
 
             senseMouse(dt);
 
-            const bool paused = module && module->paused;
             if (!paused)
-                stepPhysics(dt);
+                t += dt;
+            syncAndStep(dt, paused);
+
+            // bursts age
+            if (!paused)
+                for (int k = 0; k < 8; ++k)
+                    if (bursts[k].on)
+                    {
+                        bursts[k].age += dt;
+                        if (bursts[k].age >= bursts[k].life)
+                            bursts[k].on = false;
+                    }
 
             agmm::screen(vg, 0.f, 0.f, EV_DISP_W, EV_DISP_H);
 
@@ -2186,16 +2995,58 @@ namespace
 
             nvgSave(vg);
             nvgScissor(vg, EV_TANK_PAD, EV_TANK_PAD, EV_TANK_W, EV_TANK_H);
-            drawShadow(vg, cx, cy);
+
+            for (int s = 0; s < EV_SLOTS; ++s)
+                if (bodies[s].shown)
+                    drawShadow(vg, cx, cy, bodies[s]);
             drawFood(vg, cx, cy);
             drawMouse(vg, cx, cy);
 
-            // back-to-front: far spikes and droplets, the body, then near spikes and droplets
-            drawSpikes(vg, cx, cy, gloss, false);
-            drawDrops(vg, cx, cy, gloss, false);
-            drawBody(vg, cx, cy, gloss);
-            drawSpikes(vg, cx, cy, gloss, true);
-            drawDrops(vg, cx, cy, gloss, true);
+            // necks between newborns and their parents (under the bodies)
+            for (int s = 0; s < EV_SLOTS; ++s)
+            {
+                const Body &c = bodies[s];
+                if (!c.shown || c.parent < 0 || c.parent >= EV_SLOTS)
+                    continue;
+                const Body &p = bodies[c.parent];
+                if (!p.shown || p.dieK > 0.f)
+                    continue;
+                drawBridge(vg, cx, cy, c, p);
+            }
+
+            // depth order: lower on screen = nearer; newborns on top
+            int order[EV_SLOTS];
+            int n = 0;
+            for (int s = 0; s < EV_SLOTS; ++s)
+            {
+                if (!bodies[s].shown)
+                    continue;
+                const float key = bodies[s].offY + ((bodies[s].age < 0.8f && bodies[s].parent >= 0) ? 1000.f : 0.f);
+                int k = n++;
+                while (k > 0)
+                {
+                    const Body &o = bodies[order[k - 1]];
+                    const float ok = o.offY + ((o.age < 0.8f && o.parent >= 0) ? 1000.f : 0.f);
+                    if (ok <= key)
+                        break;
+                    order[k] = order[k - 1];
+                    --k;
+                }
+                order[k] = s;
+            }
+
+            // back-to-front per body: far spikes and droplets, the body, then near spikes and droplets
+            for (int i = 0; i < n; ++i)
+            {
+                const Body &b = bodies[order[i]];
+                drawSpikes(vg, cx, cy, gloss, false, b);
+                drawDrops(vg, cx, cy, gloss, false, b);
+                drawBody(vg, cx, cy, gloss, b);
+                drawSpikes(vg, cx, cy, gloss, true, b);
+                drawDrops(vg, cx, cy, gloss, true, b);
+            }
+
+            drawBurstsFlat(vg, cx, cy);
             nvgRestore(vg);
 
             // glass lip
@@ -2213,11 +3064,27 @@ namespace
             nvgStrokeWidth(vg, 1.f);
             nvgStroke(vg);
 
+            // the readout shows the elder (oldest living) lifeform
+            const Body *elder = nullptr;
+            int pop = 0;
+            for (int s = 0; s < EV_SLOTS; ++s)
+            {
+                const Body &b = bodies[s];
+                if (!b.shown || b.dieK > 0.f)
+                    continue;
+                ++pop;
+                if (!elder || b.age > elder->age)
+                    elder = &b;
+            }
+            const int mood = elder ? elder->mood : (int)Evolved::MOOD_WANDER;
+            const float energy = elder ? elder->energy : 0.7f;
+            const float trust = module ? module->trustA.load() : 0.6f;
+
             const float ry = EV_AREA_H + 7.f;
-            char buf[48];
+            char buf[64];
             const float fld = module ? module->fieldSmoothed.load() : 0.58f;
             const float env = module ? module->envSmoothed.load() : 0.1f;
-            snprintf(buf, sizeof(buf), "FIELD %3.0f%%  NRG %3.0f%%", clampT(fld, 0.f, 1.f) * 100.f, clampT(energy, 0.f, 1.f) * 100.f);
+            snprintf(buf, sizeof(buf), "FIELD %3.0f%%  NRG %3.0f%%  LIFE x%d", clampT(fld, 0.f, 1.f) * 100.f, clampT(energy, 0.f, 1.f) * 100.f, std::max(1, pop));
             agmm::text(vg, 6.f, ry, buf, 7.f, agmm::accent(), agmm::ALIGN_L, 0.5f);
             snprintf(buf, sizeof(buf), "ENV %4.1fV", clampT(env * 10.f, 0.f, 10.f));
             agmm::text(vg, EV_DISP_W - 6.f, ry, buf, 7.f, agmm::accent(), agmm::ALIGN_R, 0.5f);
@@ -2252,14 +3119,53 @@ namespace
 
             // I/O + buttons: inputs and buttons plain, outputs tinted
             agmm::sectionHeader(vg, EV_PANEL_W, EV_SEC2_Y, "I / O", 10.f);
-            for (int i = 0; i < 12; ++i)
+            for (int i = 0; i < EV_IO_N; ++i)
             {
                 const float cx = evIoX(i);
-                agmm::plate(vg, cx, EV_IO_TOP, EV_IO_W, EV_IO_H, i >= 2 && i < 8);
+                agmm::plate(vg, cx, EV_IO_TOP, EV_IO_W, EV_IO_H, i >= 3 && i < 9);
                 agmm::text(vg, cx, EV_IO_TOP + 8.f, EV_IO_LABELS[i], 7.f, agmm::dim(), agmm::ALIGN_C, 0.5f);
             }
 
             Widget::draw(args);
+        }
+    };
+
+    // Menu entry for one background colour: name, colour swatch, check mark.
+    struct EvSwatchItem : MenuItem
+    {
+        Evolved *mod = nullptr;
+        int idx = 0;
+
+        EvSwatchItem(Evolved *m, int i)
+        {
+            mod = m;
+            idx = i;
+            text = EV_PALETTE[i].name;
+            rightText = CHECKMARK(m->bgIndex == i);
+        }
+
+        void step() override
+        {
+            MenuItem::step();
+            box.size.x = std::max(box.size.x, 150.f);
+        }
+
+        void onAction(const ActionEvent &e) override
+        {
+            mod->bgIndex = idx;
+        }
+
+        void draw(const DrawArgs &args) override
+        {
+            MenuItem::draw(args);
+            const EvSwatch &c = EV_PALETTE[idx];
+            nvgBeginPath(args.vg);
+            nvgRoundedRect(args.vg, box.size.x - 56.f, 3.f, 24.f, box.size.y - 6.f, 3.f);
+            nvgFillColor(args.vg, nvgRGB(c.r, c.g, c.b));
+            nvgFill(args.vg);
+            nvgStrokeWidth(args.vg, 1.f);
+            nvgStrokeColor(args.vg, nvgRGBA(0, 0, 0, 110));
+            nvgStroke(args.vg);
         }
     };
 
@@ -2291,31 +3197,49 @@ struct EvolvedWidget : ModuleWidget
             addInput(createInputCentered<DarkPJ301MPort>(Vec(cx, EV_CTRL_TOP + 55.f), module, EV_KNOBS[i].cv));
         }
         agmm::addKnobArcs(this, 2.f);
-        // I/O band: 2 inputs, 6 outputs, 4 buttons
+
+        // I/O band: 3 inputs (L, R, pulse), 6 outputs, 5 buttons
         const float jy = EV_IO_TOP + 24.f;
         addInput(createInputCentered<DarkPJ301MPort>(Vec(evIoX(0), jy), module, Evolved::AUDIO_INPUT));
-        addInput(createInputCentered<DarkPJ301MPort>(Vec(evIoX(1), jy), module, Evolved::PULSE_INPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(2), jy), module, Evolved::ENV_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(3), jy), module, Evolved::FIELD_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(4), jy), module, Evolved::X_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(5), jy), module, Evolved::Y_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(6), jy), module, Evolved::ENERGY_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(7), jy), module, Evolved::EAT_OUTPUT));
+        addInput(createInputCentered<DarkPJ301MPort>(Vec(evIoX(1), jy), module, Evolved::AUDIO_R_INPUT));
+        addInput(createInputCentered<DarkPJ301MPort>(Vec(evIoX(2), jy), module, Evolved::PULSE_INPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(3), jy), module, Evolved::ENV_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(4), jy), module, Evolved::FIELD_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(5), jy), module, Evolved::X_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(6), jy), module, Evolved::Y_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(7), jy), module, Evolved::ENERGY_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(evIoX(8), jy), module, Evolved::EAT_OUTPUT));
 
-        addParam(createParamCentered<TL1105>(Vec(evIoX(8), jy), module, Evolved::PAUSE_PARAM));
-        addParam(createParamCentered<TL1105>(Vec(evIoX(9), jy), module, Evolved::RESET_PARAM));
-        addParam(createParamCentered<TL1105>(Vec(evIoX(10), jy), module, Evolved::AUDIO_PARAM));
-        addParam(createParamCentered<TL1105>(Vec(evIoX(11), jy), module, Evolved::MOUSE_PARAM));
-        addChild(createLightCentered<SmallLight<agmm::VioletLight>>(Vec(evIoX(8) + 13.f, jy), module, Evolved::PAUSE_LIGHT));
-        addChild(createLightCentered<SmallLight<agmm::CyanLight>>(Vec(evIoX(10) + 13.f, jy), module, Evolved::AUDIO_LIGHT));
-        addChild(createLightCentered<SmallLight<agmm::CyanLight>>(Vec(evIoX(11) + 13.f, jy), module, Evolved::MOUSE_LIGHT));
+        addParam(createParamCentered<TL1105>(Vec(evIoX(9), jy), module, Evolved::PAUSE_PARAM));
+        addParam(createParamCentered<TL1105>(Vec(evIoX(10), jy), module, Evolved::RESET_PARAM));
+        addParam(createParamCentered<TL1105>(Vec(evIoX(11), jy), module, Evolved::AUDIO_PARAM));
+        addParam(createParamCentered<TL1105>(Vec(evIoX(12), jy), module, Evolved::MOUSE_PARAM));
+        addParam(createParamCentered<TL1105>(Vec(evIoX(13), jy), module, Evolved::GLOW_PARAM));
+        addChild(createLightCentered<SmallLight<agmm::VioletLight>>(Vec(evIoX(9) + 11.5f, jy), module, Evolved::PAUSE_LIGHT));
+        addChild(createLightCentered<SmallLight<agmm::CyanLight>>(Vec(evIoX(11) + 11.5f, jy), module, Evolved::AUDIO_LIGHT));
+        addChild(createLightCentered<SmallLight<agmm::CyanLight>>(Vec(evIoX(12) + 11.5f, jy), module, Evolved::MOUSE_LIGHT));
+        addChild(createLightCentered<SmallLight<agmm::VioletLight>>(Vec(evIoX(13) + 11.5f, jy), module, Evolved::GLOW_LIGHT));
     }
 
     void appendContextMenu(Menu *menu) override
     {
         agmm::addYouTubeLink(menu); // adds "Visit my youtube channel!"
-        agmm::addGitLink(menu); // adds "Visit my git repo!"
-        // ... your other menu items ...
+        agmm::addGitLink(menu);     // adds "Visit my git repo!"
+
+        Evolved *m = dynamic_cast<Evolved *>(module);
+        if (!m)
+            return;
+
+        menu->addChild(new MenuSeparator);
+
+        // 16-colour palette for the tank background
+        menu->addChild(createSubmenuItem("Background color", EV_PALETTE[clampT(m->bgIndex, 0, 15)].name, [=](Menu *sub)
+                                         {
+            for (int i = 0; i < 16; ++i)
+                sub->addChild(new EvSwatchItem(m, i)); }));
+
+        menu->addChild(createMenuItem("Give birth now", "", [=]()
+                                      { m->pendingBirth = true; }));
     }
 };
 

@@ -2,7 +2,18 @@
 
 ## 1. Overview
 
+# PsyDelay
+
+## 1. Overview
+
 `PsyDelay` is a 36 HP (540 × 380 px) psychedelic stereo delay with a rich set of self-modulation features. Its core is a modulated stereo delay line (up to ~2 s) with feedback, reverse playback, ping-pong and phase-flip stereo routing, plus an input gate and a chain of character effects on the wet path: time modulation, crossfeed, glitch, ring mod, sample-rate reduction, bitcrush, feedback/howl, freeze, drive, colour (band-limiting) filtering, and an optional clock-synced tempo lock.
+
+Signal path: 
+in → input gate → [+ feedback] → lo/hi-cut → 5 V soft-clip → delay line
+→ cubic read (slewed, LFO-modulated time, optional clock sync, reverse)
+→ glitch, ring mod, sample-rate reduction, bitcrush → feedback
+(crossfeed, howl) / freeze → drive → phase flip → dry/wet mix → out
+
 
 Key features:
 - Stereo delay up to ~2 s, exponential time control (Surge XT style) with tape-like glide
@@ -21,6 +32,7 @@ Key features:
 - Drive (level-preserving tanh saturation)
 - Colour: 20 Hz high-pass + 2-pole low-pass inside the feedback loop
 - Live delay-line timeline display with tap markers, mod wobble, glitch ring, L/R meters, and state chips
+- All switches have LEDs (violet for FREEZE, cyan for the rest)
 
 ## Module Screenshot
 
@@ -40,6 +52,22 @@ Key features:
 - `PsyDelay` inherits from `rack::Module`
 - `PDPanelBackground`, `PDDisplayWidget` inherit from `rack::TransparentWidget`
 - `PsyDelayWidget` inherits from `rack::ModuleWidget`
+
+### Layout constants (source-level)
+
+| Constant | Value | Meaning |
+|----------|-------|---------|
+| `PD_BINS` | 130 | display overview bins (2 px each, 260 px timeline) |
+| `PD_PANEL_W` | 540 (36 HP) | panel width |
+| `PD_PANEL_H` | 380 | panel height |
+| `PD_DISP_X/Y` | 124 / 34 | display origin |
+| `PD_DISP_W/H` | 292 / 152 | display size |
+| `PD_NDIV` | 14 | clock-sync note divisions |
+| `PD_LCOL[2]` | {36, 88} | left block columns |
+| `PD_RCOL[2]` | {452, 504} | right block columns |
+| `PD_KTOP[4]` | {58, 108, 158, 208} | knob cell rows |
+| `PD_SW_TOP` | 200 | switch row top |
+| `PD_JACK_TOP` | 283 | jack row top |
 
 ### State (grouped)
 
@@ -73,7 +101,7 @@ $$
 t_{\text{delay}} = \min\!\left(2^{-8 + 9 \cdot t_{\text{norm}}},\; \frac{N_{\text{buf}} - 4}{f_s}\right) \; \text{seconds}
 $$
 
-This gives roughly **3.9 ms to 2 s** across the knob range. The knob's own Rack display uses the same exponential mapping (display base 512, multiplier 1/256).
+This gives roughly **3.9 ms to 2 s** across the knob range. The knob's own Rack display uses the same exponential mapping (`configParam` arguments: unit `" s"`, display base `512`, display multiplier `1/256`, display offset `0`).
 
 ### Delay time (clocked mode)
 
@@ -129,7 +157,14 @@ For forward playback, `readPos = writePos − d`. For reverse playback, `readPos
 
 ### Read interpolation
 
-Reads are performed with a **cubic Hermite** (`pdReadCubic`) interpolation, giving clean pitch glides and tape-like behaviour.
+Reads are performed with a **cubic Hermite** (`pdReadCubic`) interpolation, giving clean pitch glides and tape-like behaviour:
+
+$$
+\text{out} = ((c_3 f + c_2) f + c_1) f + y_1,\quad
+c_1 = \tfrac{1}{2}(y_2 - y_0),\;
+c_2 = y_0 - 2.5 y_1 + 2 y_2 - 0.5 y_3,\;
+c_3 = \tfrac{1}{2}(y_3 - y_0) + 1.5 (y_1 - y_2)
+$$
 
 ### Glitch
 
@@ -190,7 +225,7 @@ $$
 \text{fbR} = \text{fbAmt}\,[(1-cf)\,\text{wetR} + cf\,\text{wetL}]
 $$
 
-In ping-pong, the gated input is mono-summed into the left line and the right input is set to 0, so repeats bounce L → R → L.
+In ping-pong, the gated input is mono-summed into the left line and the right input is set to 0 (`inWL = ½(inWL+inWR)`, `inWR = 0`), so repeats bounce L → R → L.
 
 The howl range pushes feedback above unity; the ±5 V soft clipper in the buffer holds the result in a stable self-oscillation.
 
@@ -198,7 +233,7 @@ The howl range pushes feedback above unity; the ±5 V soft clipper in the buffer
 
 The signal entering the buffer is `in + fb`, then filtered:
 
-1. **20 Hz high-pass** (DC blocker): `hp += hpCoef·(x − hp)`; `x −= hp`.
+1. **20 Hz high-pass** (DC blocker): `hp += hpCoef·(x − hp)`; `x −= hp`, with `hpCoef = 1 − e^{−2π·20/f_s}`.
 2. **2-pole low-pass** cascaded one-poles, with cutoff:
 
 $$
@@ -401,6 +436,14 @@ $$
 $$
 x_{\text{target}} \sim U(-1, 1) \text{ at } 1.5\text{ Hz},\quad x_{\text{sm}} \leftarrow x_{\text{sm}} + (x_{\text{target}} - x_{\text{sm}})\min(1,\,4\Delta t)
 $$
+
+### Cubic Hermite read
+
+$$
+\text{out} = ((c_3 f + c_2) f + c_1) f + y_1
+$$
+
+with the four-point slopes/spline coefficients given in §3.
 
 ### Ring mod
 
