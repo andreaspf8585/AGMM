@@ -1216,6 +1216,7 @@ struct RandomWalkWidget : ModuleWidget
     // and "Gate X duration" / "Gate Y duration" submenus.
     void appendContextMenu(ui::Menu *menu) override
     {
+        agmm::addYouTubeLink(menu); // adds "Visit my youtube channel!"
         agmm::addGitLink(menu); // adds "Visit my git repo!"
         RandomWalk *module = dynamic_cast<RandomWalk *>(this->module);
         if (!module)

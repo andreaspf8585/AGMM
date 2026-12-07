@@ -27,6 +27,18 @@
 // "random voltage per step" mode that ignores the voltage trimpots and
 // generates a new random voltage on every visited step.
 //
+// SEQUENCES
+// ---------
+// The module stores 16 independent sequences. Each sequence holds its own 64
+// voltages and 64 visit probabilities. The SEQ knob (1..16, default 1) and the
+// SEQ CV input select the active sequence: the CV adds to the knob at 1.5
+// sequences per volt (0..10 V spans 1..16) and the sum is clamped to 1..16.
+// Switching saves the grid into the old slot and loads the new slot into the
+// trimpots, so every existing feature (mutation, randomize, menu actions)
+// simply works on the active sequence. STEPS, START, DIRECTION and the other
+// control knobs are global and are not part of a sequence. All 16 sequences
+// are stored in the patch.
+//
 // In addition, when a forward or reverse cycle completes, the module
 // periodically attempts to mutate the active-step voltages. A "wait cycles"
 // knob snaps to 1/2/4/8/16/32/64 cycles (1 = every cycle). When an attempt
@@ -39,26 +51,27 @@
 //
 // Outputs: CV out, inverted CV out, a short cycle gate (on each completed
 // forward/reverse cycle), and a short STEP trigger (on each visited clock).
-// Inputs: clock, reset, and a randomize trigger (which randomizes all step
-// voltages). A front-panel RANDOMIZE button does the same.
+// Inputs: clock, reset, sequence CV, and a randomize trigger (which
+// randomizes all step voltages). Front-panel buttons: RAND V randomizes the
+// step voltages, RAND PROB randomizes the visit probabilities.
 //
 // A live 8x8 grid display shows, per cell: the step number, a voltage bar,
 // a probability bar, a skip cross for zero-probability steps, a warm start
 // marker, and a cyan/grey playhead (cyan when the node was visited, grey
 // when it was skipped). A separate status screen shows the current step,
-// HIT/SKIP flag, direction/chip states, current voltage, probability and
-// mutation wait/mutation readouts.
+// HIT/SKIP flag, direction/chip states, current voltage, sequence number,
+// probability and mutation wait/mutation readouts.
 //
 // File structure:
 //   1. Layout constants (38 HP = 570x380 px).
 //   2. WaitCyclesParamQuantity (7-position knob showing 1/2/4/8/16/32/64).
 //   3. VoltageParamQuantity (volt/note entry for the step voltage knobs).
-//   4. PsySeq module: state, mapping, randomization helpers, JSON
-//      persistence, and process().
+//   4. PsySeq module: state, sequence bank, mapping, randomization helpers,
+//      JSON persistence, and process().
 //   5. Anonymous-namespace UI: colour helpers, blockHeader, PSPanelBackground,
 //      PSGridWidget, PSStatusWidget.
 //   6. PsySeqWidget: places controls, jacks, the grid, the status screen,
-//      the randomize button and the context menu.
+//      the buttons and the context menu.
 //   7. Model registration.
 // ============================================================
 
@@ -67,6 +80,9 @@
 // ------------------------------------------------------------
 static const float PS_PANEL_W = RACK_GRID_WIDTH * 38; // 570
 static const float PS_PANEL_H = RACK_GRID_HEIGHT;     // 380
+
+// Number of stored sequences.
+static const int PS_NUM_SEQS = 16;
 
 // 8 x 8 step grid: cell 36 x 36, pitch 40 x 39
 //   top row: step number (left), skip cross, LED (right)
@@ -87,11 +103,15 @@ static const float PS_LTOP[3] = {52.f, 112.f, 172.f};
 static const float PS_LCELL_W = 54.f, PS_LCELL_H = 56.f;
 static const float PS_SCR_X = 12.f, PS_SCR_Y = 242.f, PS_SCR_W = 108.f, PS_SCR_H = 104.f;
 
-// Right jack block: 2 columns of 46 x 52 cells
+// Right block: 2 columns of 46 x 46 cells.
+//   OUTPUT: 2 rows.  INPUT: 4 rows (the last row is one wide cell).
 static const float PS_RCOL[2] = {485.f, 535.f};
-static const float PS_RTOP[4] = {52.f, 112.f, 202.f, 262.f};
-static const float PS_RCELL_W = 46.f, PS_RCELL_H = 52.f;
-static const float PS_OUT_HDR_Y = 40.f, PS_IN_HDR_Y = 190.f;
+static const float PS_RTOP[2] = {50.f, 98.f};                  // output rows
+static const float PS_ITOP[4] = {164.f, 212.f, 260.f, 308.f}; // input rows
+static const float PS_RCELL_W = 46.f, PS_RCELL_H = 46.f;
+static const float PS_RWIDE_W = 96.f;  // width of the wide RAND PROB cell
+static const float PS_RJ_DY = 30.f;    // jack / knob / button centre below a cell's top edge
+static const float PS_OUT_HDR_Y = 40.f, PS_IN_HDR_Y = 154.f;
 
 // ------------------------------------------------------------
 // Wait cycles: the parameter is a snapped index 0..6 which maps to
@@ -179,13 +199,17 @@ struct PsySeq : Module
         MUTATION_WAIT_PARAM,
         PROB_OFFSET, // 64 knobs: visit probability per cell
         PROB_MAX = PROB_OFFSET + 64,
-        PARAMS_LEN = PROB_MAX
+        // Appended after the old last parameter so existing patches still load.
+        SEQ_PARAM = PROB_MAX,
+        RAND_PROB_BUTTON,
+        PARAMS_LEN
     };
     enum InputId
     {
         CLOCK_INPUT,
         RESET_INPUT,
         RANDOMIZE_TRIGGER_INPUT,
+        SEQ_CV_INPUT,
         INPUTS_LEN
     };
     enum OutputId
@@ -214,12 +238,21 @@ struct PsySeq : Module
     dsp::SchmittTrigger resetTrigger;
     dsp::SchmittTrigger randomizeTrigger;
     dsp::SchmittTrigger randomizeInputTrigger;
+    dsp::SchmittTrigger randomizeProbTrigger;
 
     dsp::PulseGenerator cyclePulse;
     dsp::PulseGenerator stepPulse;
 
     float lastSteps = 8.f;
     float lastStart = 1.f;
+
+    // ---- sequence bank ----
+    // The trimpot params always hold the ACTIVE sequence. The bank holds all
+    // 16; the slot of the active sequence is refreshed from the params
+    // whenever we switch away from it or save the patch.
+    int curSeq = 0; // active sequence, 0..15
+    float bankKnob[PS_NUM_SEQS][64];
+    float bankProb[PS_NUM_SEQS][64];
 
     // Display data (written by the audio thread, read by the UI thread;
     // a torn read is only cosmetic)
@@ -229,8 +262,8 @@ struct PsySeq : Module
     float mutFlash = 0.f;
 
     // Constructor: configures all parameters (with snapping where needed),
-    // the 64 voltage and probability trimpots, the 64 lights, the three
-    // inputs, four outputs and the clock->CV bypass.
+    // the 64 voltage and probability trimpots, the 64 lights, the four
+    // inputs, four outputs and the clock->CV bypass, then clears the bank.
     PsySeq()
     {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -245,6 +278,7 @@ struct PsySeq : Module
         configSwitch(RANDOM_VOLTAGE_PARAM, 0.f, 1.f, 0.f, "Random voltage per step", {"Off", "On"});
 
         configButton(RANDOMIZE_BUTTON, "Randomize all step voltages");
+        configButton(RAND_PROB_BUTTON, "Randomize all visit probabilities");
 
         configParam(MUTATION_PARAM, 0.f, 1.f, 0.f, "Mutation probability (per step)", "%", 0.f, 100.f);
 
@@ -252,6 +286,10 @@ struct PsySeq : Module
         auto waitQuantity = configParam<WaitCyclesParamQuantity>(
             MUTATION_WAIT_PARAM, 0.f, (float)PS_WAIT_MAX_INDEX, 0.f, "Wait cycles before mutation attempt");
         waitQuantity->snapEnabled = true;
+
+        // Sequence number 1..16 (whole numbers only)
+        configParam<rack::engine::ParamQuantity>(SEQ_PARAM, 1.f, (float)PS_NUM_SEQS, 1.f, "Sequence");
+        paramQuantities[SEQ_PARAM]->snapEnabled = true;
 
         for (int i = 0; i < 64; i++)
         {
@@ -265,12 +303,74 @@ struct PsySeq : Module
         configInput(CLOCK_INPUT, "Clock");
         configInput(RESET_INPUT, "Reset");
         configInput(RANDOMIZE_TRIGGER_INPUT, "Randomize trigger");
+        configInput(SEQ_CV_INPUT, "Sequence CV (adds to the knob, 1.5 sequences per volt)");
         configOutput(OUTPUT_OUT, "CV out");
         configOutput(CYCLE_GATE_OUTPUT, "Cycle gate");
         configOutput(STEP_TRIGGER_OUTPUT, "Step trigger (every visited clock)");
         configOutput(INV_OUTPUT, "Inverted CV out");
 
         configBypass(CLOCK_INPUT, OUTPUT_OUT);
+
+        clearBank();
+    }
+
+    // ---- sequence bank helpers ----
+
+    // Sets every stored sequence to the parameter defaults (voltages 0,
+    // probabilities 100%).
+    void clearBank()
+    {
+        for (int s = 0; s < PS_NUM_SEQS; ++s)
+        {
+            for (int i = 0; i < 64; ++i)
+            {
+                bankKnob[s][i] = 0.f;
+                bankProb[s][i] = 1.f;
+            }
+        }
+    }
+
+    // Copies the 128 trimpot values (the active sequence) into its bank slot.
+    void saveCurrentToBank()
+    {
+        for (int i = 0; i < 64; ++i)
+        {
+            bankKnob[curSeq][i] = params[KNOB_OFFSET + i].getValue();
+            bankProb[curSeq][i] = params[PROB_OFFSET + i].getValue();
+        }
+    }
+
+    // Copies the active sequence's bank slot into the 128 trimpots.
+    void loadBankToParams()
+    {
+        for (int i = 0; i < 64; ++i)
+        {
+            params[KNOB_OFFSET + i].setValue(bankKnob[curSeq][i]);
+            params[PROB_OFFSET + i].setValue(bankProb[curSeq][i]);
+        }
+    }
+
+    // Returns the wanted sequence (0..15): the SEQ knob (1..16) plus the CV
+    // (1.5 sequences per volt, so 0..10 V spans the whole range), clamped.
+    int selectedSequence()
+    {
+        int base = (int)std::round(params[SEQ_PARAM].getValue()) - 1;
+        int offset = 0;
+        if (inputs[SEQ_CV_INPUT].isConnected())
+            offset = (int)std::round(inputs[SEQ_CV_INPUT].getVoltage() * 1.5f);
+        return math::clamp(base + offset, 0, PS_NUM_SEQS - 1);
+    }
+
+    // Switches to sequence `n` (0..15): stores the current grid in its slot
+    // and loads the new one into the trimpots. No-op if already active.
+    void switchSequence(int n)
+    {
+        n = math::clamp(n, 0, PS_NUM_SEQS - 1);
+        if (n == curSeq)
+            return;
+        saveCurrentToBank();
+        curSeq = n;
+        loadBankToParams();
     }
 
     // Position inside the sequence -> knob index (0..63), honouring the start step
@@ -340,25 +440,57 @@ struct PsySeq : Module
             params[PROB_OFFSET + i].setValue(v);
     }
 
-    // Randomises every cell's visit probability trimpot.
+    // Randomises every cell's visit probability trimpot (used by the
+    // RAND PROB button and the context menu).
     void randomizeAllProbabilities()
     {
         for (int i = 0; i < 64; i++)
             params[PROB_OFFSET + i].setValue(random::uniform());
     }
 
-    // Serialises the voltage range so patches reopen with the same output
-    // scaling.
+    // Rack reset hook: restores all params to their defaults, clears every
+    // stored sequence and returns to sequence 1.
+    void onReset(const ResetEvent &e) override
+    {
+        Module::onReset(e);
+        clearBank();
+        curSeq = 0;
+        updateHeldVoltage();
+    }
+
+    // Serialises the voltage range, the active sequence number and all 16
+    // sequences (the active one is refreshed from the trimpots first).
     json_t *dataToJson() override
     {
+        saveCurrentToBank();
+
         json_t *rootJ = json_object();
         json_object_set_new(rootJ, "voltMin", json_real(voltMin));
         json_object_set_new(rootJ, "voltMax", json_real(voltMax));
+        json_object_set_new(rootJ, "curSeq", json_integer(curSeq));
+
+        json_t *bankJ = json_array();
+        for (int s = 0; s < PS_NUM_SEQS; ++s)
+        {
+            json_t *seqJ = json_object();
+            json_t *kJ = json_array();
+            json_t *pJ = json_array();
+            for (int i = 0; i < 64; ++i)
+            {
+                json_array_append_new(kJ, json_real(bankKnob[s][i]));
+                json_array_append_new(pJ, json_real(bankProb[s][i]));
+            }
+            json_object_set_new(seqJ, "knob", kJ);
+            json_object_set_new(seqJ, "prob", pJ);
+            json_array_append_new(bankJ, seqJ);
+        }
+        json_object_set_new(rootJ, "bank", bankJ);
         return rootJ;
     }
 
-    // Restores the voltage range from a patch, falling back to -1..1 if the
-    // values are missing or invalid, then refreshes the held CV.
+    // Restores the voltage range (falling back to -1..1 if invalid) and the
+    // sequence bank. Patches saved before sequences existed have no bank:
+    // their trimpots become sequence 1.
     void dataFromJson(json_t *rootJ) override
     {
         json_t *minJ = json_object_get(rootJ, "voltMin");
@@ -372,25 +504,77 @@ struct PsySeq : Module
             voltMin = -1.f;
             voltMax = 1.f;
         }
+
+        curSeq = 0;
+        json_t *curJ = json_object_get(rootJ, "curSeq");
+        if (curJ && json_is_integer(curJ))
+            curSeq = math::clamp((int)json_integer_value(curJ), 0, PS_NUM_SEQS - 1);
+
+        json_t *bankJ = json_object_get(rootJ, "bank");
+        if (bankJ && json_is_array(bankJ))
+        {
+            clearBank();
+            size_t n = std::min((size_t)PS_NUM_SEQS, json_array_size(bankJ));
+            for (size_t s = 0; s < n; ++s)
+            {
+                json_t *seqJ = json_array_get(bankJ, s);
+                if (!seqJ || !json_is_object(seqJ))
+                    continue;
+                json_t *kJ = json_object_get(seqJ, "knob");
+                json_t *pJ = json_object_get(seqJ, "prob");
+                for (int i = 0; i < 64; ++i)
+                {
+                    if (kJ && json_is_array(kJ))
+                    {
+                        json_t *v = json_array_get(kJ, i);
+                        if (v && json_is_number(v))
+                            bankKnob[s][i] = math::clamp((float)json_number_value(v), 0.f, 1.f);
+                    }
+                    if (pJ && json_is_array(pJ))
+                    {
+                        json_t *v = json_array_get(pJ, i);
+                        if (v && json_is_number(v))
+                            bankProb[s][i] = math::clamp((float)json_number_value(v), 0.f, 1.f);
+                    }
+                }
+            }
+            loadBankToParams();
+        }
+        else
+        {
+            // old patch: the loaded trimpots are the first sequence
+            curSeq = 0;
+            saveCurrentToBank();
+        }
+
         updateHeldVoltage();
     }
 
-    // Main audio callback: handles the RANDOMIZE button and trigger, clamps
-    // and reacts to STEPS/START changes, handles RESET, advances the
-    // position on each clock according to direction, applies the per-cell
-    // visit probability, fires the STEP trigger on visited steps, counts
-    // completed cycles and periodically mutates the step voltages (each
-    // active step independently), then updates the CV/inverted CV/cycle
-    // gate/step trigger outputs and the grid LEDs.
+    // Main audio callback: handles the RANDOMIZE buttons and trigger,
+    // switches sequence from the SEQ knob + CV, clamps and reacts to
+    // STEPS/START changes, handles RESET, advances the position on each
+    // clock according to direction, applies the per-cell visit probability,
+    // fires the STEP trigger on visited steps, counts completed cycles and
+    // periodically mutates the step voltages (each active step
+    // independently), then updates the CV/inverted CV/cycle gate/step
+    // trigger outputs and the grid LEDs.
     void process(const ProcessArgs &args) override
     {
-        // Button randomize
+        // Button randomize (voltages)
         if (randomizeTrigger.process(params[RANDOMIZE_BUTTON].getValue()))
             randomizeAllStepKnobs();
 
-        // External trigger randomize
+        // External trigger randomize (voltages)
         if (randomizeInputTrigger.process(inputs[RANDOMIZE_TRIGGER_INPUT].getVoltage()))
             randomizeAllStepKnobs();
+
+        // Button randomize (visit probabilities)
+        if (randomizeProbTrigger.process(params[RAND_PROB_BUTTON].getValue()))
+            randomizeAllProbabilities();
+
+        // Sequence selection: switch before the clock so a simultaneous clock
+        // edge already plays the new sequence
+        switchSequence(selectedSequence());
 
         float stepsParam = params[STEPS_PARAM].getValue();
         float startParam = params[START_PARAM].getValue();
@@ -712,7 +896,9 @@ namespace
 
         // Draws all static panel art: base panel, bezels, the VOLTAGE/
         // PROBABILITY/START STEP grid legend, the six CONTROL cells, the
-        // four OUTPUT jack cells (tinted), and the INPUT jack cells.
+        // four OUTPUT jack cells (tinted), and the INPUT cells (clock,
+        // reset, SEQ knob, SEQ CV, randomize input/button, and the wide
+        // RAND PROB button).
         void draw(const DrawArgs &args) override
         {
             NVGcontext *vg = args.vg;
@@ -747,18 +933,22 @@ namespace
             for (int i = 0; i < 6; ++i)
                 ag::cell(vg, PS_LCOL[i % 2], PS_LTOP[i / 2], PS_LCELL_W, PS_LCELL_H, lab[i]);
 
-            // ---- right block ----
+            // ---- right block: outputs ----
             blockHeader(vg, 510.f, PS_OUT_HDR_Y, "OUTPUT", 48.f, colProb());
             ag::cell(vg, PS_RCOL[0], PS_RTOP[0], PS_RCELL_W, PS_RCELL_H, "CV OUT", true);
             ag::cell(vg, PS_RCOL[1], PS_RTOP[0], PS_RCELL_W, PS_RCELL_H, "STEP", true);
             ag::cell(vg, PS_RCOL[0], PS_RTOP[1], PS_RCELL_W, PS_RCELL_H, "CYCLE", true);
             ag::cell(vg, PS_RCOL[1], PS_RTOP[1], PS_RCELL_W, PS_RCELL_H, "CV INV", true);
 
+            // ---- right block: inputs ----
             blockHeader(vg, 510.f, PS_IN_HDR_Y, "INPUT", 48.f, ag::accent());
-            ag::cell(vg, PS_RCOL[0], PS_RTOP[2], PS_RCELL_W, PS_RCELL_H, "CLK");
-            ag::cell(vg, PS_RCOL[1], PS_RTOP[2], PS_RCELL_W, PS_RCELL_H, "RESET");
-            ag::cell(vg, PS_RCOL[0], PS_RTOP[3], PS_RCELL_W, PS_RCELL_H, "RAND IN");
-            ag::cell(vg, PS_RCOL[1], PS_RTOP[3], PS_RCELL_W, PS_RCELL_H, "RAND");
+            ag::cell(vg, PS_RCOL[0], PS_ITOP[0], PS_RCELL_W, PS_RCELL_H, "CLK");
+            ag::cell(vg, PS_RCOL[1], PS_ITOP[0], PS_RCELL_W, PS_RCELL_H, "RESET");
+            ag::cell(vg, PS_RCOL[0], PS_ITOP[1], PS_RCELL_W, PS_RCELL_H, "SEQ");
+            ag::cell(vg, PS_RCOL[1], PS_ITOP[1], PS_RCELL_W, PS_RCELL_H, "SEQ CV");
+            ag::cell(vg, PS_RCOL[0], PS_ITOP[2], PS_RCELL_W, PS_RCELL_H, "RAND IN");
+            ag::cell(vg, PS_RCOL[1], PS_ITOP[2], PS_RCELL_W, PS_RCELL_H, "RAND V");
+            ag::cell(vg, 510.f, PS_ITOP[3], PS_RWIDE_W, PS_RCELL_H, "RAND PROB");
 
             Widget::draw(args);
         }
@@ -770,7 +960,7 @@ namespace
     // Live 8x8 grid display: draws the 64 cell backgrounds with their step
     // numbers on layer 0, and on layer 1 the active-range tint, mutation
     // flash, voltage bar, probability bar, zero-probability cross, start
-    // marker and playhead ring.
+    // marker, playhead ring and the active sequence number (legend row).
     struct PSGridWidget : TransparentWidget
     {
         PsySeq *module = nullptr;
@@ -807,8 +997,9 @@ namespace
         // Layer-1 overlay: for each cell, draws active-range tint and
         // mutation flash, the voltage and probability bars, a skip cross if
         // the probability is zero, the start marker, and the playhead ring
-        // (cyan if visited, grey if skipped). Uses demo data when there is
-        // no module.
+        // (cyan if visited, grey if skipped). Also draws "SEQ nn" at the
+        // right end of the legend row above the grid. Uses demo data when
+        // there is no module.
         void drawLayer(const DrawArgs &args, int layer) override
         {
             if (layer != 1)
@@ -818,7 +1009,7 @@ namespace
             }
             NVGcontext *vg = args.vg;
 
-            int steps, start, cur;
+            int steps, start, cur, seq;
             float flash, mutFlash;
             bool randMode, visited;
             float knob[64], prob[64];
@@ -827,6 +1018,7 @@ namespace
                 steps = (int)module->params[PsySeq::STEPS_PARAM].getValue();
                 start = (int)module->params[PsySeq::START_PARAM].getValue();
                 cur = module->curIndex;
+                seq = module->curSeq + 1;
                 visited = module->curVisited;
                 flash = module->stepFlash;
                 mutFlash = module->mutFlash;
@@ -842,6 +1034,7 @@ namespace
                 steps = 16;
                 start = 1;
                 cur = 5;
+                seq = 1;
                 visited = true;
                 flash = 0.6f;
                 mutFlash = 0.f;
@@ -854,6 +1047,13 @@ namespace
             }
             steps = std::min(std::max(steps, 1), 64);
             start = std::min(std::max(start, 1), 64);
+
+            // sequence number in the legend row (just above the grid)
+            {
+                char sb[16];
+                snprintf(sb, sizeof(sb), "SEQ %02d", seq);
+                ag::text(vg, PS_GRID_W - 2.f, -9.f, sb, 7.f, ag::accent(), ag::ALIGN_R, 0.5f);
+            }
 
             for (int i = 0; i < 64; ++i)
             {
@@ -953,8 +1153,9 @@ namespace
     // Status screen
     // ------------------------------------------------------------
     // Live status screen: shows the current step / total, HIT/SKIP flag,
-    // direction/RAND V/MUT chips, a voltage bar, the current voltage,
-    // probability and the mutation wait/mutation readouts.
+    // direction/RAND V/MUT chips, a voltage bar, the current voltage, the
+    // active sequence with the step probability, and the mutation
+    // wait/mutation readouts.
     struct PSStatusWidget : TransparentWidget
     {
         PsySeq *module = nullptr;
@@ -984,7 +1185,7 @@ namespace
             NVGcontext *vg = args.vg;
             const float W = PS_SCR_W;
 
-            int steps, pos, dir, wait, cyc, curIdx;
+            int steps, pos, dir, wait, cyc, curIdx, seq;
             float volt, vmin, vmax, mut, flash, prob;
             bool rnd, visited;
             if (module)
@@ -1002,6 +1203,7 @@ namespace
                 flash = module->stepFlash;
                 visited = module->curVisited;
                 curIdx = module->curIndex;
+                seq = module->curSeq + 1;
                 prob = module->params[PsySeq::PROB_OFFSET + curIdx].getValue();
             }
             else
@@ -1018,6 +1220,7 @@ namespace
                 rnd = false;
                 flash = 0.f;
                 visited = true;
+                seq = 1;
                 prob = 0.75f;
             }
             dir = std::min(std::max(dir, 0), 2);
@@ -1066,7 +1269,7 @@ namespace
             snprintf(buf, sizeof(buf), "%+.2fV", volt);
             ag::text(vg, W / 2.f, 76.f, buf, 9.f, nvgRGBA(0xff, 0xe6, 0x80, 230), ag::ALIGN_C, 0.5f);
 
-            snprintf(buf, sizeof(buf), "PROB %.0f%%", prob * 100.f);
+            snprintf(buf, sizeof(buf), "SEQ %02d  PROB %.0f%%", seq, prob * 100.f);
             ag::text(vg, W / 2.f, 88.f, buf, 7.f, colProb(), ag::ALIGN_C, 0.5f);
 
             snprintf(buf, sizeof(buf), "WAIT %d/%d  MUT %.0f%%", cyc, wait, mut * 100.f);
@@ -1080,15 +1283,15 @@ namespace
 
 // ------------------------------------------------------------
 // Module widget: adds the static panel, screws, the 8x8 grid and status
-// screen, the six CONTROL knobs/switches, the eight right-block jacks/button
-// and the 64 grid LEDs, plus the right-click menu.
+// screen, the six CONTROL knobs/switches, the SEQ knob, the right-block
+// jacks/buttons and the 64 grid LEDs, plus the right-click menu.
 // ------------------------------------------------------------
 struct PsySeqWidget : ModuleWidget
 {
     // Builds the widget tree: static background, screws, grid, status
-    // screen, the six CONTROL cells, the eight right-block jacks and the
-    // RANDOMIZE button, and the 64 per-cell LEDs plus voltage and
-    // probability trimpots.
+    // screen, the six CONTROL cells, the SEQ knob, the right-block jacks and
+    // the RAND V / RAND PROB buttons, and the 64 per-cell LEDs plus voltage
+    // and probability trimpots.
     PsySeqWidget(PsySeq *module)
     {
         setModule(module);
@@ -1104,6 +1307,11 @@ struct PsySeqWidget : ModuleWidget
         addChild(new PSGridWidget(module));
         addChild(new PSStatusWidget(module));
 
+        // ---- control centres (each sits PS_RJ_DY below its cell's top edge) ----
+        const float oy[2] = {PS_RTOP[0] + PS_RJ_DY, PS_RTOP[1] + PS_RJ_DY};
+        const float iy[4] = {PS_ITOP[0] + PS_RJ_DY, PS_ITOP[1] + PS_RJ_DY,
+                             PS_ITOP[2] + PS_RJ_DY, PS_ITOP[3] + PS_RJ_DY};
+
         // ---- left block: control sits 35 px below each cell's top edge ----
         const float ky[3] = {PS_LTOP[0] + 35.f, PS_LTOP[1] + 35.f, PS_LTOP[2] + 35.f};
         addParam(createParamCentered<RoundSmallBlackKnob>(Vec(PS_LCOL[0], ky[0]), module, PsySeq::STEPS_PARAM));
@@ -1112,17 +1320,23 @@ struct PsySeqWidget : ModuleWidget
         addParam(createParamCentered<CKSS>(Vec(PS_LCOL[1], ky[1]), module, PsySeq::RANDOM_VOLTAGE_PARAM));
         addParam(createParamCentered<RoundSmallBlackKnob>(Vec(PS_LCOL[0], ky[2]), module, PsySeq::MUTATION_WAIT_PARAM));
         addParam(createParamCentered<RoundSmallBlackKnob>(Vec(PS_LCOL[1], ky[2]), module, PsySeq::MUTATION_PARAM));
+        // SEQ knob (input block): added before the knob arcs so it gets one too
+        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(PS_RCOL[0], iy[1]), module, PsySeq::SEQ_PARAM));
         agmm::addKnobArcs(this, 2.f);
-        // ---- right block: jacks sit 32 px below each cell's top edge ----
-        const float jy[4] = {PS_RTOP[0] + 32.f, PS_RTOP[1] + 32.f, PS_RTOP[2] + 32.f, PS_RTOP[3] + 32.f};
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], jy[0]), module, PsySeq::OUTPUT_OUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], jy[0]), module, PsySeq::STEP_TRIGGER_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], jy[1]), module, PsySeq::CYCLE_GATE_OUTPUT));
-        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], jy[1]), module, PsySeq::INV_OUTPUT));
-        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], jy[2]), module, PsySeq::CLOCK_INPUT));
-        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], jy[2]), module, PsySeq::RESET_INPUT));
-        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], jy[3]), module, PsySeq::RANDOMIZE_TRIGGER_INPUT));
-        addParam(createParamCentered<VCVButton>(Vec(PS_RCOL[1], jy[3]), module, PsySeq::RANDOMIZE_BUTTON));
+
+        // ---- right block: outputs ----
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], oy[0]), module, PsySeq::OUTPUT_OUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], oy[0]), module, PsySeq::STEP_TRIGGER_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], oy[1]), module, PsySeq::CYCLE_GATE_OUTPUT));
+        addOutput(createOutputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], oy[1]), module, PsySeq::INV_OUTPUT));
+
+        // ---- right block: inputs and buttons ----
+        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], iy[0]), module, PsySeq::CLOCK_INPUT));
+        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], iy[0]), module, PsySeq::RESET_INPUT));
+        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[1], iy[1]), module, PsySeq::SEQ_CV_INPUT));
+        addInput(createInputCentered<DarkPJ301MPort>(Vec(PS_RCOL[0], iy[2]), module, PsySeq::RANDOMIZE_TRIGGER_INPUT));
+        addParam(createParamCentered<VCVButton>(Vec(PS_RCOL[1], iy[2]), module, PsySeq::RANDOMIZE_BUTTON));
+        addParam(createParamCentered<VCVButton>(Vec(510.f, iy[3]), module, PsySeq::RAND_PROB_BUTTON));
 
         // ---- 8 x 8 grid: LED top-right, voltage trimpot left, probability trimpot right ----
         for (int i = 0; i < 64; ++i)
@@ -1137,7 +1351,7 @@ struct PsySeqWidget : ModuleWidget
 
     // Adds the right-click menu: the voltage range submenu, "randomize/clear
     // all step voltages", and "all probabilities 100% / randomize all
-    // probabilities".
+    // probabilities" (all act on the active sequence).
     void appendContextMenu(ui::Menu *menu) override
     {
         agmm::addGitLink(menu); // adds "Visit my git repo!"

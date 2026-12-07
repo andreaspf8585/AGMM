@@ -8,7 +8,7 @@ Youtube channel: https://www.youtube.com/@andreas.gkogkos
 [Currently the plugin is not publised in VCV library. You have to install it manually. Here's how:](docs/InstallPlugin.md)
 
 ## Introduction
-The AGMM plugin is a comprehensive suite of 63 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
+The AGMM plugin is a comprehensive suite of 65 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
 
 At its core, the collection embraces the philosophy of self-composing machines—instruments that can schedule their own chords, layers, and textures. The flagship AMB module exemplifies this approach: an 8-voice detuned pad with tape-loop bells, Euclidean heartbeat layers, and probabilistic processing that runs through granular clouds and cathedral reverbs. Its compact sibling AMB_MINI offers the same automatic chord progression engine in a smaller footprint, allowing both to coexist in a single patch.
 
@@ -16,11 +16,11 @@ Beyond the generative instruments, the collection offers an exhaustive array of 
 
 The collection's chaos and modulation sources are equally ambitious: physics-driven generators based on pendula, strange attractors, N-body gravity simulations, and even a Galton board with real ball physics. These aren't abstract LFOs but simulated physical systems integrated at audio rate with RK4 methods, producing genuinely unpredictable yet controllable modulation. For more traditional modulation, ExpressLFO provides a 20-output multi-LFO with four waveforms, five ratios, clock sync, and a chaos control.
 
-Probability and randomness are woven throughout—from the simple dice rolls of Dice to the 16-voice pattern-recording capabilities of DiceOnSteroids, from the per-channel dice of LuckyGate to Euclidean step grids and generative arpeggiators like ArpLib with its 20-group chord library.
+Probability and randomness are woven throughout—from the simple dice rolls of Dice to the 16-voice pattern-recording capabilities of DiceOnSteroids, from the per-channel dice of LuckyGate to Euclidean step grids and generative arpeggiators like ArpLib with its 20-group chord library. RandV takes the opposite approach to the dice modules: instead of gating and pitching a melody, it fills a 40 HP panel with an 8 × 8 grid of 64 independent random voltages across eight pre-wired ranges, all re-rolled on every clock edge and slewed to their new targets at a globally adjustable rate.
 
 The rhythmic side is covered by DNB, an 80 HP jungle / drum & bass percussion generator with fifteen fully synthesized drum lanes, a deterministic bar engine driven by style, density, chaos, swing, humanization and drift, and a master section of filter, bit crush, parallel compression and dub delay—its three break voices are drum-synth interpretations rather than samples.
 
-The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, trust system, and life cycle) and Lifeform add a dimension of audio-reactive generative eye candy. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain.
+The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, trust system, and life cycle) and Lifeform add a dimension of audio-reactive generative eye candy. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain. Octava provides clean, quantized octave transposition for polyphonic pitch CVs, with a knob that visually tracks the combined knob + CV shift.
 
 Whether you're building a self-playing ambient patch, exploring chaotic modulation, or simply seeking characterful reverbs and delays, this collection provides the building blocks—and the inspiration—for music that discovers itself.
 
@@ -31,7 +31,7 @@ Whether you're building a self-playing ambient patch, exploring chaotic modulati
 
 # AGMM Module Catalogue
 
-The plugin is a collection of **63 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
+The plugin is a collection of **65 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
 
 ---
 
@@ -127,13 +127,14 @@ The plugin is a collection of **63 modules** grouped into functional families. M
 ---
 
 ## 8. Random & Probability
-*Dice rolls, weighted randomness and probabilistic gate / pitch generation.*
+*Dice rolls, weighted randomness, probabilistic gates and full random voltage fields.*
 
 | Module | Description |
 |--------|-------------|
 | **Dice** | Polyphonic random-gate / random V/Oct generator. On each clock edge, per-voice dice rolls open gates with configurable probability and latch random voltages, output raw and quantized to one of 60+ scales. |
 | **DiceOnSteroids** | Expanded 16-voice probabilistic gate / random V/Oct generator with random modes (uniform, walk, drunk, gaussian), a 16 × 64 pattern recorder/player, train mode, glide, CV over most parameters, and an RNG seed input. |
 | **LuckyGate** | 8 HP polyphonic probabilistic gate. On every rising edge each channel rolls an independent die against the PROBABILITY knob (plus 0–10 V CV); a successful roll makes the output follow the input gate for its entire duration, otherwise it stays low. Live 16-cell channel grid (pass = accent, reject = warm), 32-slot rolling history, running HIT % and CH readouts, and a probability ring with a CV-modulated effective-value dot. |
+| **RandV** | 40 HP random voltage field. An 8 × 8 grid of 64 outputs, each row hard-wired to a fixed voltage range (0..1, ±1, 0..2, ±2, 0..5, ±5, 0..10, ±10 V). One clock input re-rolls every output on each rising edge; a global SLEW knob (0–10000 ms/V, cubic taper) slews each cell linearly toward its new target in double precision. Per-cell cyan (positive) / violet (negative) LEDs, an 8 × 8 bar-graph monitor with zero line, sign colouring and numeric readouts, a 50 ms clock flash, and held voltages saved in JSON. |
 
 ---
 
@@ -160,10 +161,11 @@ The plugin is a collection of **63 modules** grouped into functional families. M
 ---
 
 ## 11. Pitch Processing
-*Quantisation, tuning and scale mapping.*
+*Quantisation, tuning, scale mapping and octave transposition.*
 
 | Module | Description |
 |--------|-------------|
+| **Octava** | 8 HP polyphonic octave shifter. Adds or subtracts whole octaves (or continuous fractions when quantize is off) to a polyphonic 1 V/oct pitch signal; knob ±4 octaves plus CV (1 V = 1 octave) summed and clamped to ±4; knob drawn at knob + CV; quantize option; display with shift readout, state chips, octave ladder and IN/OUT voltages. |
 | **Quantara** | Polyphonic 1 V/oct pitch quantizer with 16 built-in scales plus an editable custom scale. Root/scale/transpose via knob + CV, glide, three quantize modes (nearest/down/up), and optional clocked sample & hold. Each voice emits a note-change trigger. Display shows a pitch-class wheel, staircase transfer plot and a clickable keyboard for editing the custom scale. |
 
 ---
@@ -253,10 +255,10 @@ The plugin is a collection of **63 modules** grouped into functional families. M
 | Filters & Waveshapers | 3 | Bastion, MagicBox, Phasmal |
 | Oscillators & Voices | 5 | Ladder, Oscillator, Stagger, Stagger2, TritoneParadox |
 | Chaos & Modulation | 8 | BouncingBalls, ExpressLFO, Galton, PsyLFO, RandomWalk, Spikes, SpringPendulum, XBodyProblem |
-| Random & Probability | 3 | Dice, DiceOnSteroids, LuckyGate |
+| Random & Probability | 4 | Dice, DiceOnSteroids, LuckyGate, RandV |
 | Sequencers & Patterns | 5 | Arplib, CellAutoGate, ExpressArpeggiator, PsySeq, Stasis |
 | Drums & Percussion | 1 | DNB |
-| Pitch Processing | 1 | Quantara |
+| Pitch Processing | 2 | Octava, Quantara |
 | Sampling | 1 | Sampler |
 | Utilities & Logic | 6 | Clockwork, Gates, Merger, Range, Splitter, Swapper |
 | Mixers & VCAs | 4 | Mixer3, Mixer6, VCA2, VCAPoly |
@@ -264,7 +266,7 @@ The plugin is a collection of **63 modules** grouped into functional families. M
 | Switches & Routing | 2 | SwitchLines1to8, SwitchLines8to1 |
 | Noise & Weather | 1 | RainStorm |
 | Visualisers | 3 | Evolved, Lifeform, Plot |
-| **Total** | **63** | |
+| **Total** | **65** | |
 ## Module Documentation
 
 [Explore the AGMM modules documentation (alphabeticaly)](docs/README.md)

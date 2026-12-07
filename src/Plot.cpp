@@ -58,11 +58,16 @@ static const int H_DIVS = 10; // horizontal grid divisions (full width = time/sc
 
 // Sample buffer (power of two so we can wrap with a mask)
 static const int MAX_CHANNELS = 16;
-static const int BUFFER_SIZE = 1 << 16;
+static const int BUFFER_SIZE = 1 << 19; // fields in packDisp() are 19 bits wide
 static const int BUFFER_MASK = BUFFER_SIZE - 1;
 // Longest window we allow. Keeping it below the buffer size leaves slack so the
 // UI thread can safely read a latched window while the audio thread keeps writing.
 static const int MAX_WINDOW = BUFFER_SIZE * 3 / 4;
+// Above this engine rate only every Nth sample is recorded, so that 5 s always fits.
+static const float MAX_RECORD_RATE = 48000.f;
+// Time knob range, as log2(seconds): 2 samples at 48 kHz (~0.04 ms) ... 5000 ms
+static const float TIME_MIN_LOG2 = -14.55f;
+static const float TIME_MAX_LOG2 = 2.321928f;
 
 // ------------------------------------------------------------
 // Small helpers
@@ -178,20 +183,21 @@ struct DispSnap
     float shift = 0.f;
 };
 
-// Pack (start, len, pre, sub-sample shift) into a single 64-bit word.
+// Pack (start, len, pre, sub-sample shift) into a single 64-bit word:
+// 19 + 19 + 19 bits for the sample indices, 7 bits for the shift.
 static uint64_t packDisp(int start, int len, int pre, float shift)
 {
-    uint64_t sq = (uint64_t)rack::math::clamp((int)(shift * 256.f), 0, 255);
-    return (uint64_t)(start & 0xFFFF) | ((uint64_t)(len & 0xFFFF) << 16) | ((uint64_t)(pre & 0xFFFF) << 32) | (sq << 48);
+    uint64_t sq = (uint64_t)rack::math::clamp((int)(shift * 128.f), 0, 127);
+    return (uint64_t)(start & 0x7FFFF) | ((uint64_t)(len & 0x7FFFF) << 19) | ((uint64_t)(pre & 0x7FFFF) << 38) | (sq << 57);
 }
 // Inverse of packDisp().
 static DispSnap unpackDisp(uint64_t p)
 {
     DispSnap d;
-    d.start = (int)(p & 0xFFFF);
-    d.len = (int)((p >> 16) & 0xFFFF);
-    d.pre = (int)((p >> 32) & 0xFFFF);
-    d.shift = (float)((p >> 48) & 0xFF) / 256.f; // sub-sample trigger offset
+    d.start = (int)(p & 0x7FFFF);
+    d.len = (int)((p >> 19) & 0x7FFFF);
+    d.pre = (int)((p >> 38) & 0x7FFFF);
+    d.shift = (float)((p >> 57) & 0x7F) / 128.f; // sub-sample trigger offset
     return d;
 }
 
@@ -257,6 +263,7 @@ struct Plot : Module
     float level = 0.f;
     bool hold = false;
     dsp::ClockDivider ctrlDiv;
+    int decim = 1, decimCount = 0; // record every decim-th engine sample
 
     // Trigger state machine
     bool armed = false, capturing = false;
@@ -274,8 +281,8 @@ struct Plot : Module
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 
         configParam(PARAM_SCALE, 0.5f, 10.f, 2.f, "Vertical scale (top/bottom edge)", " V");
-        // Time is stored as log2(seconds): 1 ms ... 1 s, shown in seconds
-        configParam(PARAM_TIME, -10.f, 0.f, -3.3219f, "Time per screen", " s", 2.f, 1.f);
+        // Time is stored as log2(seconds), shown in milliseconds
+        configParam(PARAM_TIME, TIME_MIN_LOG2, TIME_MAX_LOG2, -3.3219f, "Time per screen", " ms", 2.f, 1000.f);
         configParam(PARAM_OFFSET, -10.f, 10.f, 0.f, "Vertical offset", " V");
         configParam(PARAM_LEVEL, -10.f, 10.f, 0.f, "Trigger level", " V");
         configParam(PARAM_CHAN, 1.f, 16.f, 1.f, "Focus channel (trigger & readouts)");
@@ -333,8 +340,10 @@ struct Plot : Module
     // --------------------------------------------------------
     void updateControls(float sr)
     {
+        decim = std::max(1, (int)std::ceil(sr / MAX_RECORD_RATE - 0.01f));
+        const float recSr = sr / decim;
         float t = std::exp2(params[PARAM_TIME].getValue());
-        win = rack::math::clamp((int)(t * sr), 32, MAX_WINDOW);
+        win = rack::math::clamp((int)std::round(t * recSr), 2, MAX_WINDOW);
         pre = win / 4;
         mode = (int)std::round(params[PARAM_MODE].getValue());
         src = (int)std::round(params[PARAM_SRC].getValue());
@@ -344,7 +353,7 @@ struct Plot : Module
         hold = params[PARAM_HOLD].getValue() > 0.5f;
         // Hysteresis scales with the display so noisy signals do not double-trigger
         hyst = std::max(0.05f, 0.02f * params[PARAM_SCALE].getValue());
-        dispSr = sr;
+        dispSr = recSr;
     }
 
     // --------------------------------------------------------
@@ -374,16 +383,22 @@ struct Plot : Module
             return;
         }
 
+        // Everything below runs at the recording rate
+        if (++decimCount < decim)
+            return;
+        decimCount = 0;
+        const float recSr = args.sampleRate / decim;
+        const float recTime = args.sampleTime * decim;
+
         // --- Record --------------------------------------------------------
         for (int k = 0; k < 2; ++k)
         {
             int n = rack::math::clamp(inputs[INPUT_A + k].getChannels(), 0, MAX_CHANNELS);
-            // Newly appearing channels start from silence, not stale history
-            for (int c = channels[k]; c < n; ++c)
-                std::fill(wave[k][c].begin(), wave[k][c].end(), 0.f);
             channels[k] = n;
-            for (int ch = 0; ch < n; ++ch)
-                wave[k][ch][writePos] = inputs[INPUT_A + k].getVoltage(ch);
+            // Unused channels record silence, so a newly appearing one has no
+            // stale history (clearing its whole buffer at once would stall audio)
+            for (int ch = 0; ch < MAX_CHANNELS; ++ch)
+                wave[k][ch][writePos] = ch < n ? inputs[INPUT_A + k].getVoltage(ch) : 0.f;
         }
         const int writeIdx = writePos;
         writePos = (writePos + 1) & BUFFER_MASK;
@@ -419,7 +434,7 @@ struct Plot : Module
         prevX = x;
 
         // --- Decide which window the display shows -------------------------
-        const int timeout = std::max(2 * win, (int)(0.25f * args.sampleRate));
+        const int timeout = std::max(2 * win, (int)(0.25f * recSr));
 
         if (mode == 0)
         {
@@ -429,6 +444,10 @@ struct Plot : Module
         }
         else
         {
+            // Turning TIME abandons a pending capture, which could take seconds
+            if (capturing && capWin != win)
+                capturing = false;
+
             if (capturing)
             {
                 if (--postRemaining <= 0)
@@ -455,7 +474,7 @@ struct Plot : Module
         }
 
         trigActive = (mode != 0) && (sinceTrig < timeout);
-        lights[LIGHT_TRIG].setBrightnessSmooth(trigActive ? 1.f : 0.f, args.sampleTime);
+        lights[LIGHT_TRIG].setBrightnessSmooth(trigActive ? 1.f : 0.f, recTime);
     }
 };
 
@@ -529,8 +548,8 @@ struct PlotDisplay : TransparentWidget
                 for (int ch = 0; ch < cChans[k]; ++ch)
                 {
                     std::vector<float> &c = cache[k][ch];
-                    if ((int)c.size() < MAX_WINDOW)
-                        c.resize(MAX_WINDOW);
+                    if ((int)c.size() < cLen)
+                        c.resize(cLen);
                     const float *src = m->wave[k][ch].data();
                     int first = std::min(cLen, BUFFER_SIZE - d.start);
                     std::memcpy(c.data(), src + d.start, (size_t)first * sizeof(float));

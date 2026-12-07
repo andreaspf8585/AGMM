@@ -1,7 +1,7 @@
 {
   "slug": "AGMM",
   "name": "AGMM",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "license": "proprietary",
   "brand": "AGMM",
   "author": "Andreas Gkogkos",
@@ -549,6 +549,25 @@
       "description": "LFO",
       "tags": [
         "LFO"
+      ]
+    },
+    {
+      "slug": "Octava",
+      "name": "Octava",
+      "description": "Octave shifter",
+      "tags": [
+        "Utility",
+        "polyphonic",
+        "Octave",
+        "Shifter"
+      ]
+    },
+    {
+      "slug": "RandV",
+      "name": "RandV",
+      "description": "Random voltages within many different ranges",
+      "tags": [
+        "Random"
       ]
     }
   ]
