@@ -2,6 +2,7 @@
 #include "GitLoad.hpp"
 #include "plugin.hpp"
 #include "AgmmViz.hpp"
+#include "BlackHoleDisplay.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,8 +19,9 @@
 // -----------------------------------------------------------------------------
 // Black Hole is a 16 HP stereo reverb built from six parallel modulated delay
 // lines per channel (an "FDN-lite" structure) with damping, a stereo
-// pre-delay, feedback, a wet low-cut and a dry/wet mix. CV (with
-// attenuverters) controls mix, feedback, darkness and modulation.
+// pre-delay, feedback, a wet low-cut and a dry/wet mix. All eight main knobs
+// have a CV input. Pre-delay, spread, width and low cut have bipolar
+// attenuverters; mix, feedback, darkness and modulation have attenuators.
 //
 // Stereo widening:
 //   - true stereo pre-delay (L and R are no longer summed to mono),
@@ -27,13 +29,13 @@
 //   - the right LFOs run in quadrature with the left,
 //   - WIDTH scales the side (L-R) component of the wet signal.
 //
-// Visualisation (see AgmmViz.hpp): scope, 5 s decay history with RT60 slope,
-// L/R meters with peak hold, 16-band spectrum with peak hold, goniometer,
-// correlation meter and per-delay-line activity bars.
+// Visualisation (see BlackHoleDisplay.hpp): one view at a time, click the
+// screen to cycle waveform, 5 s decay history with RT60 slope, L/R meters,
+// 16-band spectrum, goniometer with correlation, delay-line activity.
 //
 // File structure:
 //   1. Constants.
-//   2. BlackHoleReverb module (DSP, params, JSON persistence for CV range).
+//   2. BlackHoleReverb module (DSP, params, JSON persistence for CV range and view).
 //   3. Layout constants (16 HP = 240 x 380 px).
 //   4. Panel background widget.
 //   5. BlackHoleReverbWidget (places widgets, builds the CV-range menu).
@@ -72,8 +74,15 @@ struct BlackHoleReverb : Module
     };
     CVRange cvRangeMode = BIPOLAR_M5_5;
 
+    // Smoothed pre-delay and spread, so stepped CV does not click.
+    // Negative means "not yet initialised".
+    float preSmooth = -1.f;
+    float spreadSmooth = -1.f;
+
     // ---- display state ----
-    agmm::viz::VizData viz;
+    bh::HoleData viz;
+    int view = bh::VIEW_WAVE;
+    float rt60 = 1.f;
     int rtCounter = 0;
 
     enum ParamId
@@ -90,6 +99,10 @@ struct BlackHoleReverb : Module
         SPREAD_PARAM,
         PREDELAY_PARAM,
         LOWCUT_PARAM,
+        PREDELAY_ATTEN,
+        SPREAD_ATTEN,
+        WIDTH_ATTEN,
+        LOWCUT_ATTEN,
         PARAMS_LEN
     };
 
@@ -101,6 +114,10 @@ struct BlackHoleReverb : Module
         FEEDBACK_CV,
         DAMP_CV,
         MOD_CV,
+        PREDELAY_CV,
+        SPREAD_CV,
+        WIDTH_CV,
+        LOWCUT_CV,
         INPUTS_LEN
     };
 
@@ -130,26 +147,34 @@ struct BlackHoleReverb : Module
         configParam(PREDELAY_PARAM, 0.f, 0.25f, 0.08f, "Pre-delay", " ms", 0.f, 1000.f);
         configParam(LOWCUT_PARAM, 0.f, 1.f, 0.f, "Wet low cut", " Hz", 25.f, 20.f);
 
+        configParam(PREDELAY_ATTEN, -1.f, 1.f, 0.f, "Pre-delay CV amount", "%", 0.f, 100.f);
+        configParam(SPREAD_ATTEN, -1.f, 1.f, 0.f, "Spread CV amount", "%", 0.f, 100.f);
+        configParam(WIDTH_ATTEN, -1.f, 1.f, 0.f, "Width CV amount", "%", 0.f, 100.f);
+        configParam(LOWCUT_ATTEN, -1.f, 1.f, 0.f, "Low cut CV amount", "%", 0.f, 100.f);
+
         configInput(IN_L, "Left (mono if R is unpatched)");
         configInput(IN_R, "Right");
         configInput(MIX_CV, "Mix CV");
         configInput(FEEDBACK_CV, "Feedback CV");
         configInput(DAMP_CV, "Darkness CV");
         configInput(MOD_CV, "Modulation CV");
+        configInput(PREDELAY_CV, "Pre-delay CV");
+        configInput(SPREAD_CV, "Spread CV");
+        configInput(WIDTH_CV, "Width CV");
+        configInput(LOWCUT_CV, "Low cut CV");
 
         configOutput(OUT_L, "Left");
         configOutput(OUT_R, "Right");
 
         configBypass(IN_L, OUT_L);
         configBypass(IN_R, OUT_R);
-
-        viz.refV = 10.f; // outputs soft-clip at +/-10 V
     }
 
     json_t *dataToJson() override
     {
         json_t *root = json_object();
         json_object_set_new(root, "cvRangeMode", json_integer(cvRangeMode));
+        json_object_set_new(root, "view", json_integer(view));
         return root;
     }
 
@@ -161,6 +186,9 @@ struct BlackHoleReverb : Module
             int m = (int)json_integer_value(mode);
             cvRangeMode = (m == UNIPOLAR_0_10) ? UNIPOLAR_0_10 : BIPOLAR_M5_5;
         }
+        json_t *v = json_object_get(root, "view");
+        if (v)
+            view = clamp((int)json_integer_value(v), 0, bh::VIEWS_LEN - 1);
     }
 
     // Normalises a raw CV voltage to roughly -1..1 (bipolar) or 0..1 (unipolar).
@@ -209,10 +237,28 @@ struct BlackHoleReverb : Module
         float damp = clamp(dampKnob + dampCV * dampAtten, 0.f, 1.f);
         float modAmount = clamp(modKnob + modCV * modAtten, 0.f, 1.f);
 
-        float widthAmt = params[WIDTH_PARAM].getValue();
-        float spread = params[SPREAD_PARAM].getValue();
-        float preTime = params[PREDELAY_PARAM].getValue();
-        float lowCut = params[LOWCUT_PARAM].getValue();
+        // Knob + CV * attenuverter. At 100% a full-scale CV sweeps the
+        // whole range of the knob.
+        auto modulated = [&](int param, int atten, int cv, float range) -> float
+        {
+            float c = safe(scaleCV(inputs[cv].getVoltage()));
+            return clamp(params[param].getValue() + c * params[atten].getValue() * range, 0.f, range);
+        };
+        float preTarget = modulated(PREDELAY_PARAM, PREDELAY_ATTEN, PREDELAY_CV, 0.25f);
+        float spreadTarget = modulated(SPREAD_PARAM, SPREAD_ATTEN, SPREAD_CV, 1.f);
+        float widthAmt = modulated(WIDTH_PARAM, WIDTH_ATTEN, WIDTH_CV, 2.f);
+        float lowCut = modulated(LOWCUT_PARAM, LOWCUT_ATTEN, LOWCUT_CV, 1.f);
+
+        if (preSmooth < 0.f)
+        {
+            preSmooth = preTarget;
+            spreadSmooth = spreadTarget;
+        }
+        const float slew = std::min(1.f, dt / 0.05f); // about 50 ms
+        preSmooth += (preTarget - preSmooth) * slew;
+        spreadSmooth += (spreadTarget - spreadSmooth) * slew;
+        float preTime = preSmooth;
+        float spread = spreadSmooth;
 
         // ---- true-stereo pre-delay ----
         float preSamples = clamp(preTime * sr, 0.f, (float)PRE_DELAY_MAX - 2.f);
@@ -268,7 +314,7 @@ struct BlackHoleReverb : Module
             wetL += dl;
             wetR += dr;
 
-            viz.trackLine(i, 0.5f * (std::fabs(dl) + std::fabs(dr)) / 5.f, lineDecay);
+            viz.trackLine(i, 0.5f * (std::fabs(dl) + std::fabs(dr)), lineDecay);
         }
 
         writeIndex++;
@@ -316,7 +362,7 @@ struct BlackHoleReverb : Module
         {
             // Mean line time = 4221.7 samples at 44.1 kHz.
             float loopSec = 4221.7f / 44100.f;
-            viz.rt60 = agmm::viz::rt60FromLoop(loopSec, feedback);
+            rt60 = agmm::viz::rt60FromLoop(loopSec, feedback);
         }
     }
 };
@@ -326,13 +372,13 @@ struct BlackHoleReverb : Module
 //
 //   y   0-15   screws
 //   y  15      title
-//   y  28-132  display (scope / decay / meters / spectrum / stereo / lines)
-//   y 142      readouts (MIX, FB, WIDTH, RT60)
-//   y 153      section: REVERB
-//   y 159-243  row 1: MIX FEEDBACK DARKNESS MOD  (label / knob / CV + ATT)
-//   y 249-303  row 2: PREDELAY SPREAD WIDTH LOW CUT
-//   y 313      section: I / O
-//   y 319-361  4 jack cells (2 inputs left, 2 outputs right)
+//   y  28-113  display (click to cycle views)
+//   y 122      readouts (MIX, FB, WIDTH, RT60)
+//   y 137      section: REVERB
+//   y 143-219  row 1: MIX FEEDBACK DARKNESS MOD     (label / knob / CV + ATT)
+//   y 223-299  row 2: PREDELAY SPREAD WIDTH LOW CUT (label / knob / CV + ATT)
+//   y 308      section: I / O
+//   y 314-356  4 jack cells (2 inputs left, 2 outputs right)
 //   y 372      maker tag
 // ============================================================
 static const float BH_PANEL_W = RACK_GRID_WIDTH * 16; // 240
@@ -341,22 +387,19 @@ static const float BH_PANEL_H = RACK_GRID_HEIGHT;     // 380
 static const float BH_DISP_X = 14.f;
 static const float BH_DISP_Y = 28.f;
 
-static const float BH_SEC1_Y = 153.f;
+static const float BH_SEC1_Y = 137.f;
 static const float BH_CELL_W = 54.f;
 static float bhColX(int c) { return 33.f + 58.f * c; }
 
-static const float BH_ROW1_TOP = 159.f, BH_CELL1_H = 84.f;
+static const float BH_ROW1_TOP = 143.f, BH_ROW2_TOP = 223.f, BH_CELL_H = 76.f;
 static const float BH_CELL_LABEL = 9.f; // offsets from the plate top
-static const float BH_CELL_KNOB1 = 30.f;
-static const float BH_CELL_JACK = 58.f;
-static const float BH_CELL_SUBLBL = 76.f;
+static const float BH_CELL_KNOB = 29.f;
+static const float BH_CELL_JACK = 54.f;
+static const float BH_CELL_SUBLBL = 71.f;
 static const float BH_SUB_DX = 14.f; // CV jack left, attenuator right
 
-static const float BH_ROW2_TOP = 249.f, BH_CELL2_H = 54.f;
-static const float BH_CELL_KNOB2 = 32.f;
-
-static const float BH_SEC2_Y = 313.f;
-static const float BH_IO_TOP = 319.f, BH_IO_H = 42.f, BH_IO_W = 46.f;
+static const float BH_SEC2_Y = 308.f;
+static const float BH_IO_TOP = 314.f, BH_IO_H = 42.f, BH_IO_W = 46.f;
 static const float BH_IO_LABEL = 9.f, BH_IO_JACK = 28.f;
 // Horizontal centre of I/O jack i (0..3): 2 inputs then 2 outputs.
 static float bhIoX(int i) { return 33.f + 58.f * i; }
@@ -365,31 +408,24 @@ namespace
 {
     using namespace agmm::viz;
 
-    // Row 1 cell: label plus knob, CV attenuator and CV input.
+    // Control cell: label plus knob, CV attenuator and CV input.
+    // The first four are row 1, the last four are row 2.
     struct BhCellDef
     {
         const char *name;
         int param, attn, cv;
     };
-    const BhCellDef BH_CELLS[4] = {
+    const BhCellDef BH_CELLS[8] = {
         {"MIX", BlackHoleReverb::MIX_PARAM, BlackHoleReverb::MIX_ATTEN, BlackHoleReverb::MIX_CV},
         {"FEEDBACK", BlackHoleReverb::FEEDBACK_PARAM, BlackHoleReverb::FEEDBACK_ATTEN, BlackHoleReverb::FEEDBACK_CV},
         {"DARKNESS", BlackHoleReverb::DAMP_PARAM, BlackHoleReverb::DAMP_ATTEN, BlackHoleReverb::DAMP_CV},
         {"MOD", BlackHoleReverb::MOD_PARAM, BlackHoleReverb::MOD_ATTEN, BlackHoleReverb::MOD_CV},
+        {"PREDELAY", BlackHoleReverb::PREDELAY_PARAM, BlackHoleReverb::PREDELAY_ATTEN, BlackHoleReverb::PREDELAY_CV},
+        {"SPREAD", BlackHoleReverb::SPREAD_PARAM, BlackHoleReverb::SPREAD_ATTEN, BlackHoleReverb::SPREAD_CV},
+        {"WIDTH", BlackHoleReverb::WIDTH_PARAM, BlackHoleReverb::WIDTH_ATTEN, BlackHoleReverb::WIDTH_CV},
+        {"LOW CUT", BlackHoleReverb::LOWCUT_PARAM, BlackHoleReverb::LOWCUT_ATTEN, BlackHoleReverb::LOWCUT_CV},
     };
-
-    // Row 2 cell: label plus knob only.
-    struct BhPlainDef
-    {
-        const char *name;
-        int param;
-    };
-    const BhPlainDef BH_PLAIN[4] = {
-        {"PREDELAY", BlackHoleReverb::PREDELAY_PARAM},
-        {"SPREAD", BlackHoleReverb::SPREAD_PARAM},
-        {"WIDTH", BlackHoleReverb::WIDTH_PARAM},
-        {"LOW CUT", BlackHoleReverb::LOWCUT_PARAM},
-    };
+    static float bhRowTop(int i) { return i < 4 ? BH_ROW1_TOP : BH_ROW2_TOP; }
     const char *BH_IO_NAMES[4] = {"L IN", "R IN", "L OUT", "R OUT"};
 
     // Static artwork: background, section headers, control plates, labels.
@@ -405,21 +441,14 @@ namespace
 
             sectionHeader(vg, BH_PANEL_W, BH_SEC1_Y, "REVERB");
 
-            // Row 1: CV cells
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < 8; ++i)
             {
-                float cx = bhColX(i);
-                plate(vg, cx, BH_ROW1_TOP, BH_CELL_W, BH_CELL1_H);
-                drawText(vg, cx, BH_ROW1_TOP + BH_CELL_LABEL, BH_CELLS[i].name, 8.f, colDim(), ALIGN_C, 0.5f);
-                drawText(vg, cx - BH_SUB_DX, BH_ROW1_TOP + BH_CELL_SUBLBL, "CV", 7.f, colDim(), ALIGN_C, 0.5f);
-                drawText(vg, cx + BH_SUB_DX, BH_ROW1_TOP + BH_CELL_SUBLBL, "ATT", 7.f, colDim(), ALIGN_C, 0.5f);
-            }
-            // Row 2: plain knobs
-            for (int i = 0; i < 4; ++i)
-            {
-                float cx = bhColX(i);
-                plate(vg, cx, BH_ROW2_TOP, BH_CELL_W, BH_CELL2_H);
-                drawText(vg, cx, BH_ROW2_TOP + BH_CELL_LABEL, BH_PLAIN[i].name, 8.f, colDim(), ALIGN_C, 0.5f);
+                float cx = bhColX(i % 4);
+                float top = bhRowTop(i);
+                plate(vg, cx, top, BH_CELL_W, BH_CELL_H);
+                drawText(vg, cx, top + BH_CELL_LABEL, BH_CELLS[i].name, 8.f, colDim(), ALIGN_C, 0.5f);
+                drawText(vg, cx - BH_SUB_DX, top + BH_CELL_SUBLBL, "CV", 7.f, colDim(), ALIGN_C, 0.5f);
+                drawText(vg, cx + BH_SUB_DX, top + BH_CELL_SUBLBL, "ATT", 7.f, colDim(), ALIGN_C, 0.5f);
             }
 
             sectionHeader(vg, BH_PANEL_W, BH_SEC2_Y, "I / O");
@@ -453,15 +482,21 @@ struct BlackHoleReverbWidget : ModuleWidget
         addChild(createWidget<ScrewBlack>(Vec(RACK_GRID_WIDTH, box.size.y - RACK_GRID_WIDTH)));
         addChild(createWidget<ScrewBlack>(Vec(box.size.x - 2 * RACK_GRID_WIDTH, box.size.y - RACK_GRID_WIDTH)));
 
-        // Multi-panel analyser + readouts.
-        agmm::viz::ReverbDisplay *disp = new agmm::viz::ReverbDisplay(
-            module ? &module->viz : nullptr, NUM_DELAYS, "LINES", Vec(BH_DISP_X, BH_DISP_Y));
+        // Click-to-cycle analyser + readouts.
+        bh::HoleDisplay *disp = new bh::HoleDisplay();
+        disp->box.pos = Vec(BH_DISP_X, BH_DISP_Y);
+        if (module)
+        {
+            disp->data = &module->viz;
+            disp->view = &module->view;
+            disp->rt60 = &module->rt60;
+        }
         disp->readout = [module](int i, char *buf, size_t n)
         {
             float mx = module ? module->params[BlackHoleReverb::MIX_PARAM].getValue() : 0.5f;
             float fb = module ? module->params[BlackHoleReverb::FEEDBACK_PARAM].getValue() : 0.5f;
             float wd = module ? module->params[BlackHoleReverb::WIDTH_PARAM].getValue() : 1.4f;
-            float rt = module ? module->viz.rt60 : 1.0f;
+            float rt = module ? module->rt60 : 1.0f;
             switch (i)
             {
             case 0:
@@ -483,24 +518,18 @@ struct BlackHoleReverbWidget : ModuleWidget
         };
         addChild(disp);
 
-        // Row 1: knob, then CV jack (left) + attenuator (right) below it
-        for (int i = 0; i < 4; ++i)
+        // Knob, then CV jack (left) + attenuator (right) below it
+        for (int i = 0; i < 8; ++i)
         {
-            float cx = bhColX(i);
+            float cx = bhColX(i % 4);
+            float top = bhRowTop(i);
             const BhCellDef &c = BH_CELLS[i];
             addParam(createParamCentered<RoundSmallBlackKnob>(
-                Vec(cx, BH_ROW1_TOP + BH_CELL_KNOB1), module, c.param));
+                Vec(cx, top + BH_CELL_KNOB), module, c.param));
             addInput(createInputCentered<DarkPJ301MPort>(
-                Vec(cx - BH_SUB_DX, BH_ROW1_TOP + BH_CELL_JACK), module, c.cv));
+                Vec(cx - BH_SUB_DX, top + BH_CELL_JACK), module, c.cv));
             addParam(createParamCentered<Trimpot>(
-                Vec(cx + BH_SUB_DX, BH_ROW1_TOP + BH_CELL_JACK), module, c.attn));
-        }
-
-        // Row 2: PREDELAY, SPREAD, WIDTH, LOW CUT
-        for (int i = 0; i < 4; ++i)
-        {
-            addParam(createParamCentered<RoundSmallBlackKnob>(
-                Vec(bhColX(i), BH_ROW2_TOP + BH_CELL_KNOB2), module, BH_PLAIN[i].param));
+                Vec(cx + BH_SUB_DX, top + BH_CELL_JACK), module, c.attn));
         }
 
         // I/O: L IN, R IN | L OUT, R OUT

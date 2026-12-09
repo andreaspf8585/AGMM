@@ -73,3 +73,4 @@ extern Model *modelDNB;
 extern Model *modelExpressLFO;
 extern Model *modelOctava;
 extern Model* modelRandV;
+extern Model* modelPatchDesign;

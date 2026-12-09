@@ -1,7 +1,7 @@
 {
   "slug": "AGMM",
   "name": "AGMM",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "license": "proprietary",
   "brand": "AGMM",
   "author": "Andreas Gkogkos",
@@ -568,6 +568,14 @@
       "description": "Random voltages within many different ranges",
       "tags": [
         "Random"
+      ]
+    },
+    {
+      "slug": "PatchDesign",
+      "name": "PatchDesign",
+      "description": "Shows a sketch of the current patch",
+      "tags": [
+        "Utility"
       ]
     }
   ]
