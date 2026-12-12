@@ -8,7 +8,7 @@ Youtube channel: https://www.youtube.com/@andreas.gkogkos
 [Currently the plugin is not publised in VCV library. You have to install it manually. Here's how:](docs/InstallPlugin.md)
 
 ## Introduction
-The AGMM plugin is a comprehensive suite of 66 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
+The AGMM plugin is a comprehensive suite of 68 modular synthesizer modules designed for creating evolving, self-composing soundscapes. Spanning from complete generative ambient machines to specialized effects, chaotic modulation sources, and probability-driven sequencers, this collection represents a complete toolkit for exploring the boundaries between composed and emergent music.
 
 At its core, the collection embraces the philosophy of self-composing machines—instruments that can schedule their own chords, layers, and textures. The flagship AMB module exemplifies this approach: an 8-voice detuned pad with tape-loop bells, Euclidean heartbeat layers, and probabilistic processing that runs through granular clouds and cathedral reverbs. Its compact sibling AMB_MINI offers the same automatic chord progression engine in a smaller footprint, allowing both to coexist in a single patch.
 
@@ -20,7 +20,7 @@ Probability and randomness are woven throughout—from the simple dice rolls of 
 
 The rhythmic side is covered by DNB, an 80 HP jungle / drum & bass percussion generator with fifteen fully synthesized drum lanes, a deterministic bar engine driven by style, density, chaos, swing, humanization and drift, and a master section of filter, bit crush, parallel compression and dub delay—its three break voices are drum-synth interpretations rather than samples.
 
-The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, trust system, and life cycle) and Lifeform add a dimension of audio-reactive generative eye candy, while PatchDesign renders the whole patch as a live, editable block diagram you can colour, pan and export to PNG. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain. Octava provides clean, quantized octave transposition for polyphonic pitch CVs, with a knob that visually tracks the combined knob + CV shift.
+The collection is rounded out by practical utilities: polyphonic logic processors, sequential switches with crossfade, CV range mappers, mixers with per-channel CV control, and a polyphonic oscilloscope. Visual modules like Evolved (a ferrofluid lifeform with its own brain, moods, trust system, and life cycle) and Lifeform add a dimension of audio-reactive generative eye candy, while PatchDesign renders the whole patch as a live, editable block diagram you can colour, pan and export to PNG. Chroma runs a YIN pitch detector over the audio input and displays the note, cents and a live strobe, alongside a matching V/oct readout and a tracking error when both are patched. And Crypto takes a different angle entirely: a frequency-code granular processor that turns every sample into a 16-bit code, decodes it back to sound through three different engines, and lets you watch the numbers dance across a Supercell-style processor chain. Octava provides clean, quantized octave transposition for polyphonic pitch CVs, with a knob that visually tracks the combined knob + CV shift. Voice brings the classic FM-OP-style polyphonic VCO + ADSR with per-voice Lorenz chaos for distortion and detune.
 
 Whether you're building a self-playing ambient patch, exploring chaotic modulation, or simply seeking characterful reverbs and delays, this collection provides the building blocks—and the inspiration—for music that discovers itself.
 
@@ -31,7 +31,7 @@ Whether you're building a self-playing ambient patch, exploring chaotic modulati
 
 # AGMM Module Catalogue
 
-The plugin is a collection of **66 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
+The plugin is a collection of **68 modules** grouped into functional families. Most modules are standalone — you can build an entire patch from any single category — but they are designed to chain together (generative sources → modulation → filters/effects → mixers → outputs).
 
 ---
 
@@ -107,6 +107,7 @@ The plugin is a collection of **66 modules** grouped into functional families. M
 | **Stagger** | Polyphonic stereo VCO with independent filtered-random pitch drift per channel (chaos), giving a wide, unstable tone. Sine/triangle/saw/square with minBLEP anti-aliasing; 1 V/oct pitch input (no attenuverter) and CV + attenuverter on chaos, waveform and pulse width. Display shows the waveform with a phase marker plus a scrolling chaos history. |
 | **Stagger2** | 32 HP expanded Stagger: 40 waveforms (classic, band-limited additive, waveshapers, sync/PD/ring-mod, classic shapes) with three Plaits-style macro controls (HARMONICS / TIMBRE / MORPH, each with CV + attenuverter), plus a per-voice modulated stereo delay, an 8-line FDN reverb, a trigger/gate envelope, a per-voice compressor, master gain and a master compressor. Polyphonic VCO+FX output plus a mono-summed stereo FX pair. Wave scope, ENV/L/R meters and FX readouts. |
 | **TritoneParadox** | Shepard-tone pair generator for the tritone paradox illusion. Two tones separated by a 5–7 semitone interval with an adjustable Gaussian spectral envelope (centre + width), optional lower/higher context tone, and Manual/Auto sequencing. Display shows the envelope with partials, plus a pitch-class circle marking the interval. |
+| **Voice** | 20 HP polyphonic VCO + ADSR voice in the FM-OP tradition. Four waveforms (sine / triangle / saw / pulse, PolyBLEP anti-aliased, 8× oversampled and decimated), self-feedback, through-zero phase modulation, per-voice ADSR (attack, decay, sustain, release with square-law 0–10 s times), envelope-to-feedback / envelope-to-FM-depth / envelope-to-level routing, and per-voice Lorenz chaos for chaotic distortion (folding-ripple) and chaotic detune (±1 semitone). Frequency knob 11 Hz–6 kHz with note-name display and note-name parsing ("C#5", "Bb3", "440 Hz"); ±1 semitone fine tune; V/oct, gate, trigger, FM, PWM, feedback, depth, level and sustain CV inputs; ADSR stage lights and live waveform + envelope preview on the panel. |
 
 ---
 
@@ -161,10 +162,11 @@ The plugin is a collection of **66 modules** grouped into functional families. M
 ---
 
 ## 11. Pitch Processing
-*Quantisation, tuning, scale mapping and octave transposition.*
+*Quantisation, tuning, scale mapping, octave transposition and pitch measurement.*
 
 | Module | Description |
 |--------|-------------|
+| **Chroma** | 12 HP polyphonic chromatic tuner. Two independent readouts: an AUDIO screen that runs a YIN pitch detector (parabolic refinement plus multi-period averaging, 20 mV noise gate, 8× decimation to ~24 kHz, 50 ms overlapping frames) and shows note name, cents, Hz, a live strobe band that drifts with tuning error, and FLAT / IN TUNE / SHARP chips; and a V/OCT screen that converts the pitch CV to a note (0 V = C4) using the A4 REF knob (420–460 Hz), with a tracking readout showing how far the audio is from the requested pitch. No outputs — measurement only. |
 | **Octava** | 8 HP polyphonic octave shifter. Adds or subtracts whole octaves (or continuous fractions when quantize is off) to a polyphonic 1 V/oct pitch signal; knob ±4 octaves plus CV (1 V = 1 octave) summed and clamped to ±4; knob drawn at knob + CV; quantize option; display with shift readout, state chips, octave ladder and IN/OUT voltages. |
 | **Quantara** | Polyphonic 1 V/oct pitch quantizer with 16 built-in scales plus an editable custom scale. Root/scale/transpose via knob + CV, glide, three quantize modes (nearest/down/up), and optional clocked sample & hold. Each voice emits a note-change trigger. Display shows a pitch-class wheel, staircase transfer plot and a clickable keyboard for editing the custom scale. |
 
@@ -187,7 +189,7 @@ The plugin is a collection of **66 modules** grouped into functional families. M
 | **Clockwork** | 32 HP chainable master clock with six sub-clocks. Master tempo 30–300 BPM (snap knob) or external BPM input as 1 V/oct CV or as a clock at 4/8/12/24 PPQN with PLL-style tempo and phase lock. Each sub-clock has a multiply/divide ratio (x1…x64, /1…/64, including x1.5 and x2.5), swing, pulse width, delay, swing/PW CV inputs and a gate output. Phase-based engine keeps all clocks in sync through tempo changes; ratio changes are deferred to the next master bar and flagged with a SYNC badge on the per-row scope. Run/Reset buttons + inputs, Reset/Run/BPM chain outputs, optional reset-on-stop. Per-row two-period pattern scope with ghost outline, live playhead and frame progress; master scope with RUN/source/RST/LOCK status chips. |
 | **Gates** | Polyphonic logic processor taking two gate inputs (A, B) and producing seven simultaneous logic outputs: AND, OR, NOT (A), NAND, NOR, XOR, XNOR. Live 9-row scrolling logic scope with adjustable time-per-screen. |
 | **Merger** | 16 monophonic inputs merged into one polyphonic output. Output channel count equals the highest connected input, so gaps carry 0 V and channel numbering stays stable. Display shows the active channel count and a 16-segment bar. |
-| **PatchDesign** | 48 HP live block diagram of the patch. Every module with at least one cable becomes a rounded rectangle; every pair of modules joined by one or more cables becomes a single arrow (marked xN when N > 1). Layered layout in left-to-right or top-to-bottom direction; straight or curved arrows; text size, line width and colour presets (background / fill / outline / text / arrows) with "By brand" and "Auto" defaults. Drag modules to reposition, drag the background to pan, wheel to zoom around the pointer; positions and view saved with the patch. PNG export at 1× / 2× / 4× via NanoVG GL framebuffer. No audio, no params, no jacks — pure observer of the engine's cable list. |
+| **PatchDesign** | 48 HP patch visualiser and freeform sketch editor. Five diagram styles: Freeform sketch (a miniature canvas you build yourself with blocks, sockets and AUDIO / CV / GATE cables, orthogonal routing, grid snap, undo and redo), Layered (live patch, sources on one side), Star topology, Circuit board (chip-like modules, copper traces with 45° corners, solder pads) and Tree. Drag to reposition, background drag to pan, wheel zoom around the pointer, right-click menus per block / socket / cable / background. "Import real patch" and "Load example" build a sketch automatically. Colours (background / fill / outline / text / arrows), direction, corners, text size and line width are all selectable; per-module offsets and sketch persisted with the patch. PNG export at 1× / 2× / 4× via a NanoVG GL framebuffer. No audio, no params, no jacks — pure observer of the engine's cable list. |
 | **Range** | Polyphonic utility CV range mapper: linearly rescales an adjustable input window [LOW IN, HIGH IN] onto an adjustable output window [LOW, HIGH], all four endpoints set by front-panel knobs (−10 V .. +10 V). Optional output clamp and input-range presets via right-click menu. Display shows the live transfer curve, output range markers, input window, and a moving dot for the current input/output (multi-channel dots for poly). |
 | **Splitter** | Expands a single polyphonic input into sixteen monophonic outputs. Each output jack carries one channel of the incoming poly signal (or 0 V). Display shows the current channel count and a 16-segment activity bar. |
 | **Swapper** | Dual-channel crossfader. Independent L→R and R→L amounts (knob + CV/attenuverter) blend the two signals into each output. Routing-diagram display shows the four link weights as line thickness plus IN/OUT level nodes. |
@@ -254,12 +256,12 @@ The plugin is a collection of **66 modules** grouped into functional families. M
 | Delays & Echoes | 1 | PsyDelay |
 | Multi-Effects & Processors | 3 | Crypto, Pharmakon, Vortex |
 | Filters & Waveshapers | 3 | Bastion, MagicBox, Phasmal |
-| Oscillators & Voices | 5 | Ladder, Oscillator, Stagger, Stagger2, TritoneParadox |
+| Oscillators & Voices | 6 | Ladder, Oscillator, Stagger, Stagger2, TritoneParadox, Voice |
 | Chaos & Modulation | 8 | BouncingBalls, ExpressLFO, Galton, PsyLFO, RandomWalk, Spikes, SpringPendulum, XBodyProblem |
 | Random & Probability | 4 | Dice, DiceOnSteroids, LuckyGate, RandV |
 | Sequencers & Patterns | 5 | Arplib, CellAutoGate, ExpressArpeggiator, PsySeq, Stasis |
 | Drums & Percussion | 1 | DNB |
-| Pitch Processing | 2 | Octava, Quantara |
+| Pitch Processing | 3 | Chroma, Octava, Quantara |
 | Sampling | 1 | Sampler |
 | Utilities & Logic | 7 | Clockwork, Gates, Merger, PatchDesign, Range, Splitter, Swapper |
 | Mixers & VCAs | 4 | Mixer3, Mixer6, VCA2, VCAPoly |
@@ -267,7 +269,7 @@ The plugin is a collection of **66 modules** grouped into functional families. M
 | Switches & Routing | 2 | SwitchLines1to8, SwitchLines8to1 |
 | Noise & Weather | 1 | RainStorm |
 | Visualisers | 3 | Evolved, Lifeform, Plot |
-| **Total** | **66** | |
+| **Total** | **68** | |
 ## Module Documentation
 
 [Explore the AGMM modules documentation (alphabeticaly)](docs/README.md)

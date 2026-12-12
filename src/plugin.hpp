@@ -74,3 +74,5 @@ extern Model *modelExpressLFO;
 extern Model *modelOctava;
 extern Model* modelRandV;
 extern Model* modelPatchDesign;
+extern Model* modelVoice;
+extern Model* modelChroma;

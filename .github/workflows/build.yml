@@ -4,7 +4,11 @@ name: AGMM Cross-Platform Build
 on:
   push:
     branches: [main]
+    #updated 9/12/2026
+    tags:
+      - 'v*'
   pull_request:
+    #-------------------
     branches: [main]
   workflow_dispatch:
 
@@ -156,7 +160,7 @@ jobs:
           retention-days: 30
       
 
-      # new 08-12-2026
+      # new 09-12-2026
       # Publish GitHub Release
   release:
     name: Create GitHub Release

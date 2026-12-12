@@ -1,7 +1,7 @@
 {
   "slug": "AGMM",
   "name": "AGMM",
-  "version": "2.0.5",
+  "version": "2.0.6",
   "license": "proprietary",
   "brand": "AGMM",
   "author": "Andreas Gkogkos",
@@ -575,6 +575,25 @@
       "name": "PatchDesign",
       "description": "Shows a sketch of the current patch",
       "tags": [
+        "Utility"
+      ]
+    },
+    {
+      "slug": "Voice",
+      "name": "Voice",
+      "description": "VCO with envelope embeded",
+      "tags": [
+        "VCO",
+        "Envelope",
+        "Polyphony"
+      ]
+    },
+    {
+      "slug": "Chroma",
+      "name": "Chroma",
+      "description": "Chromatic Tuner",
+      "tags": [
+        "Tuner",
         "Utility"
       ]
     }
